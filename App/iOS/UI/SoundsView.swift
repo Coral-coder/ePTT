@@ -2,7 +2,7 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The Nextel sounds: preview them, pick the chirp pitch, or import your own recordings.
+/// The chirp sounds: preview them, pick the chirp pitch, or import your own recordings.
 struct SoundsView: View {
     @EnvironmentObject private var model: AppModel
     @State private var importing: Tone?
@@ -27,7 +27,7 @@ struct SoundsView: View {
                     set: { value in model.engine.updateSettings { $0.rogerBeep = value } }
                 ))
             } footer: {
-                Text("The chirp follows the iDEN spec: a tone played 24 ms on, 24 off, 24 on, 24 off, 48 on. You hear it when you get the channel and when a call comes in. Nextel had no beep at the end of a transmission, so the roger beep is off by default.")
+                Text("The chirp follows the iDEN spec: a tone played 24 ms on, 24 off, 24 on, 24 off, 48 on. You hear it when you get the channel and when a call comes in. The classic phones had no beep at the end of a transmission, so the roger beep is off by default.")
             }
             .nxRows()
 
@@ -55,14 +55,14 @@ struct SoundsView: View {
             } header: {
                 Text("Sounds")
             } footer: {
-                Text("Have your own recordings of the original Nextel sounds? Import a short audio file (up to 5 seconds) to replace any of these.")
+                Text("Have your own recordings of the classic sounds? Import a short audio file (up to 5 seconds) to replace any of these.")
             }
             .nxRows()
         }
         .nxForm()
         .clearsTabBar()
         .toggleStyle(NeonToggleStyle())
-        .navigationTitle("Nextel sounds")
+        .navigationTitle("Chirp sounds")
         .onAppear(perform: refresh)
         .fileImporter(isPresented: Binding(get: { importing != nil }, set: { if !$0 { importing = nil } }),
                       allowedContentTypes: [.audio]) { result in

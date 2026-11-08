@@ -103,6 +103,13 @@ struct JoinRequestRow: View {
         .padding(.horizontal, 14)
         .frame(minHeight: 72)
         .glass(cornerRadius: 20, glow: 0.35, strong: true)
+        .contextMenu {
+            Button(role: .destructive) {
+                model.engine.blockJoinRequest(request.id)
+            } label: {
+                Label("Block \(request.name)", systemImage: "hand.raised")
+            }
+        }
     }
 }
 

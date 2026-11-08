@@ -60,8 +60,9 @@ targets:
       path: App/iOS/Support/Info.plist
       properties:
         CFBundleDisplayName: NXTPTT
-        # Encryption is Apple's CryptoKit only (see docs/SETUP.md, export compliance).
-        ITSAppUsesNonExemptEncryption: false
+        # The app implements its own end-to-end encryption (standard algorithms, through
+        # CryptoKit): not exempt. See docs/SETUP.md, export compliance.
+        ITSAppUsesNonExemptEncryption: true
         UIAppFonts:
           - Michroma-Regular.ttf
           - Exo2-Medium.ttf
@@ -81,7 +82,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         UIBackgroundModes: [audio, push-to-talk, remote-notification]
         NSMicrophoneUsageDescription: NXTPTT uses the microphone while you hold the talk button.
-        NSCameraUsageDescription: NXTPTT uses the camera to scan contact codes.
+        NSCameraUsageDescription: NXTPTT uses the camera to read the other phone's screen during the optical handshake, and to scan talk-group codes.
         NSLocalNetworkUsageDescription: NXTPTT talks directly to nearby devices on your network, with no server in between.
         NSBluetoothAlwaysUsageDescription: NXTPTT uses Bluetooth to talk to nearby phones when there is no network.
         NSBonjourServices: [_eptt._udp, _chirp-ptt._tcp, _chirp-ptt._udp]
@@ -119,7 +120,7 @@ targets:
       path: App/NotificationService/Info.plist
       properties:
         CFBundleDisplayName: NXTPTT
-        ITSAppUsesNonExemptEncryption: false
+        ITSAppUsesNonExemptEncryption: true
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
@@ -152,8 +153,9 @@ targets:
       path: App/Watch/Info.plist
       properties:
         CFBundleDisplayName: NXTPTT
-        # Encryption is Apple's CryptoKit only (see docs/SETUP.md, export compliance).
-        ITSAppUsesNonExemptEncryption: false
+        # The app implements its own end-to-end encryption (standard algorithms, through
+        # CryptoKit): not exempt. See docs/SETUP.md, export compliance.
+        ITSAppUsesNonExemptEncryption: true
         UIAppFonts:
           - Michroma-Regular.ttf
           - Exo2-Medium.ttf

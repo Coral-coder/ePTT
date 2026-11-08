@@ -38,7 +38,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         AppModel.shared.start()
         application.registerForRemoteNotifications()
         UNUserNotificationCenter.current().delegate = self
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        // Notification permission is asked for by RootView, once the person has a name.
         return true
     }
 
@@ -96,5 +96,16 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
             AppModel.shared.engine.fetchRelay(force: true)
         }
         completionHandler()
+    }
+}
+
+/// The one-time notification permission prompt (relayed voice messages and call alerts).
+enum NotificationPermission {
+    static func requestIfNeeded() {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .notDetermined else { return }
+            center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
     }
 }

@@ -288,6 +288,10 @@ and `epoch` = 1. Then:
   next epoch), and the remaining member whose `identity_id` sorts lowest rekeys. The
   leaver remembers the group: it refuses later invites for it, answering each (at most
   hourly per sender) with another GROUP_LEAVE, until its user scans the group's code again.
+- A device whose user removes a contact, or blocks one, records a removal for them in
+  every group it shares with them and rekeys each. A blocked identity is also left out of
+  every member list the device receives afterwards (local policy: nothing is sent to it),
+  and nothing it sends is accepted on any path.
 - Receivers keep the key of the one previous epoch, and accept packets under it,
   until the next rekey replaces it.
 

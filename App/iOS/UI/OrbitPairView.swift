@@ -12,6 +12,7 @@ struct FacePairView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var pairing = OrbitPairingSession()
     @State private var savedBrightness: CGFloat?
+    @State private var cameraDenied = CameraAccessNotice.isDenied
 
     var body: some View {
         ZStack {
@@ -34,17 +35,23 @@ struct FacePairView: View {
                         .lineLimit(1)
                 }
                 .padding(.horizontal, 14)
-                GeometryReader { geo in
-                    OrbitDisplay(pairing: pairing, diameter: min(geo.size.width - 12, geo.size.height))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if cameraDenied {
+                    CameraAccessNotice(what: "the optical handshake")
+                        .padding(18)
+                } else {
+                    GeometryReader { geo in
+                        OrbitDisplay(pairing: pairing, diameter: min(geo.size.width - 12, geo.size.height))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    OrbitStepsPanel(pairing: pairing, groupName: group?.name) { dismiss() }
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 10)
                 }
-                OrbitStepsPanel(pairing: pairing, groupName: group?.name) { dismiss() }
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 10)
             }
         }
         .preferredColorScheme(.dark)
         .onAppear {
+            guard !cameraDenied else { return }
             UIApplication.shared.isIdleTimerDisabled = true
             savedBrightness = UIScreen.main.brightness
             UIScreen.main.brightness = 0.8

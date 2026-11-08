@@ -72,6 +72,8 @@ struct WatchSync: Codable, Equatable {
     var oneTimeKeys: OneTimeKeyStore?
     /// The protocol each contact was last heard on (1: an older build; 2 is final).
     var contactProtocols: [IdentityID: UInt8]?
+    /// People blocked on the phone: nothing from them is opened here either.
+    var blocked: [IdentityID]?
 }
 
 extension WatchSync {
@@ -120,20 +122,30 @@ extension WatchSync {
         return contactProtocols?[contact.id] != 3   // 3: heard under a post-quantum epoch
     }
 
-    /// Opens a relayed or pushed packet in either protocol. Nil if it isn't for us.
+    /// Blocked on the phone (Settings › Blocked people): whatever they send is dropped.
+    func isBlocked(_ sender: SenderID) -> Bool {
+        blocked?.contains { $0.senderID == sender } ?? false
+    }
+
+    /// Opens a relayed or pushed packet in either protocol. Nil if it isn't for us, or is from
+    /// someone blocked.
     func open(_ wire: Data, processor: inout PacketProcessor, legacy: inout LegacyLink?,
               maxAge: TimeInterval = Relay.lifetime) -> InboundPacket? {
         let channels = self.channels, contacts = self.contacts
+        let inbound: InboundPacket?
         if let inner = unshield(wire) {
-            return try? processor.process(inner, maxAge: maxAge,
-                                          channelLookup: { id in channels.first { $0.id == id } },
-                                          memberLookup: { id in contacts.first { $0.senderID == id }?.identity },
-                                          pairSecret: pairSecrets)
+            inbound = try? processor.process(inner, maxAge: maxAge,
+                                             channelLookup: { id in channels.first { $0.id == id } },
+                                             memberLookup: { id in contacts.first { $0.senderID == id }?.identity },
+                                             pairSecret: pairSecrets)
+        } else {
+            guard isLegacyFromContact(wire), var link = legacy else { return nil }
+            inbound = try? link.open(wire, maxAge: maxAge,
+                                     channelLookup: { id in channels.first { $0.id == id } },
+                                     identityLookup: { id in contacts.first { $0.id == id }?.identity })
+            legacy = link
         }
-        guard isLegacyFromContact(wire), var link = legacy else { return nil }
-        defer { legacy = link }
-        return try? link.open(wire, maxAge: maxAge,
-                              channelLookup: { id in channels.first { $0.id == id } },
-                              identityLookup: { id in contacts.first { $0.id == id }?.identity })
+        guard let inbound, !isBlocked(inbound.header.senderID) else { return nil }
+        return inbound
     }
 }

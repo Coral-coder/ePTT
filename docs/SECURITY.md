@@ -183,6 +183,17 @@ every member keeps them, so a member about to be removed can't keep its place by
 first, and rekeys can't jump more than 16 epochs ahead (PROTOCOL.md §5.2). Audio is not protected by the group key in
 any case: every burst key is wrapped only to the members the talker lists.
 
+Removing a contact does the same in every group shared with them. **Blocking** goes
+further: besides being removed everywhere, a blocked person is dropped at the first
+authenticated step on every path (live, push and relay; either protocol; in the app, the
+notification extension and the watch, which all hold the list), is never added back from
+a link, a group invite or a group code, and is filtered out of every member list received
+later, so nothing sent is sealed to them even if another member re-admits them. They are
+not told. What blocking can't stop: a blocked person who still holds this device's push
+token can make the phone show a generic "Open NXTPTT" notification with no content until
+iOS issues a new token, and can post undecryptable records into the relay inbox, which are
+deleted unread.
+
 ### 4.7 Verification
 
 Contacts are **unverified** when added from a link, or learned from a group's member
@@ -297,4 +308,5 @@ and it makes no claim of FIPS 140 validation.
 
 ## 7. Reporting
 
-Please report vulnerabilities privately to the maintainers before publishing them.
+Please report vulnerabilities privately to the maintainers (Coral-coder@proton.me) before
+publishing them.

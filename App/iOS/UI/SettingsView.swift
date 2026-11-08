@@ -11,6 +11,13 @@ struct SettingsView: View {
 
     private var settings: Settings { model.snapshot.settings }
 
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info["CFBundleVersion"] as? String ?? "?"
+        return "\(version) (\(build))"
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -62,7 +69,7 @@ struct SettingsView: View {
                 .nxRows()
 
                 Section("Sounds") {
-                    NavigationLink("Nextel sounds") { SoundsView() }
+                    NavigationLink("Chirp sounds") { SoundsView() }
                 }
                 .nxRows()
 
@@ -104,6 +111,33 @@ struct SettingsView: View {
                     Text("Apple Watch")
                 } footer: {
                     Text("Copies your NXTPTT identity, contacts and keys to your paired watch over the encrypted watch link, so it can send and receive through the iCloud relay when your iPhone isn't nearby.")
+                }
+                .nxRows()
+
+                Section {
+                    NavigationLink {
+                        BlockedView()
+                    } label: {
+                        LabeledContent("Blocked people", value: model.snapshot.blocked.isEmpty ? "None" : "\(model.snapshot.blocked.count)")
+                    }
+                } header: {
+                    Text("Safety")
+                } footer: {
+                    Text("Block someone from their contact page, or from their request to join your talk group. Nothing a blocked person sends reaches this phone, and they can't add you back.")
+                }
+                .nxRows()
+
+                Section {
+                    Link(destination: SupportLinks.support) { Label("Support site", systemImage: "questionmark.circle") }
+                    Link(destination: SupportLinks.privacy) { Label("Privacy policy", systemImage: "hand.raised") }
+                    if let url = SupportLinks.problemURL {
+                        Link(destination: url) { Label("Report a problem", systemImage: "envelope") }
+                    }
+                    LabeledContent("Version", value: appVersion)
+                } header: {
+                    Text("Help")
+                } footer: {
+                    Text("Support mail goes to \(SupportLinks.email). NXTPTT has no accounts and keeps no record of what anyone said, so say what you can in the mail.")
                 }
                 .nxRows()
 
@@ -228,5 +262,50 @@ struct PushKeyView: View {
         .clearsTabBar()
         .navigationTitle("Push key")
         .onAppear { shareURI = model.engine.pushKeyURI() }
+    }
+}
+
+/// Settings › Blocked people: who's blocked, and Unblock.
+struct BlockedView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        Form {
+            if model.snapshot.blocked.isEmpty {
+                Section {
+                    Text("Nobody is blocked.")
+                        .font(NX.body(15))
+                        .foregroundStyle(NX.textDim)
+                } footer: {
+                    Text("To block someone, open their contact page, or use Block on their request to join your talk group.")
+                }
+                .nxRows()
+            } else {
+                Section {
+                    ForEach(model.snapshot.blocked.sorted { $0.date > $1.date }) { person in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(person.name)
+                                    .font(NX.label(16, .semibold))
+                                    .foregroundStyle(NX.text)
+                                Text("Blocked \(person.date.formatted(.relative(presentation: .named)))")
+                                    .font(NX.body(13))
+                                    .foregroundStyle(NX.textDim)
+                            }
+                            Spacer()
+                            Button("Unblock") { model.engine.unblock(person.id) }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                } footer: {
+                    Text("Nothing a blocked person sends reaches this phone, by any path, and they can't add you back. Unblocking doesn't add them back either: they'd need to pair with you again, or send you their link.")
+                }
+                .nxRows()
+            }
+        }
+        .nxForm()
+        .clearsTabBar()
+        .navigationTitle("Blocked people")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

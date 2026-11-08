@@ -53,6 +53,8 @@ struct EngineSnapshot {
     var pendingJoins: [PendingJoin] = []
     /// People who scanned our group codes, waiting for us to let them in or not.
     var joinRequests: [JoinRequest] = []
+    /// Settings › Blocked people.
+    var blocked: [BlockedPerson] = []
     /// Contacts on an older build: protocol 1, not post-quantum (PROTOCOL.md §10.1).
     var legacyContacts: Set<IdentityID> = []
     /// Recent link events per contact (key exchange, drops), newest last, for the contact page.
@@ -170,6 +172,8 @@ final class PTTEngine {
     // Derived lookups, rebuilt whenever contacts or channels change.
     private var contactsBySender: [SenderID: Int] = [:]
     private var channelIndex: [ChannelID: Int] = [:]
+    /// Blocked people, as the sender ID their packets carry.
+    private var blockedSenders: Set<SenderID> = []
 
     private struct PeerLink {
         var endpoint: PeerPath
@@ -1189,6 +1193,8 @@ final class PTTEngine {
     /// An authenticated message, whichever protocol it came in.
     private func handleInbound(_ inbound: InboundPacket, from endpoint: PeerPath?, relayed: Bool) {
         let sender = inbound.header.senderID
+        // Blocked: nothing from them, by any path, before anything else happens.
+        guard !blockedSenders.contains(sender) else { return }
         // Heard under a post-quantum epoch: they've confirmed it, so protocol 1 is over with them.
         if !inbound.isLegacy, inbound.channel.kind == .direct, inbound.header.epoch >= 1, let contact = self.contact(sender) {
             latchReceive(contact)
@@ -2167,13 +2173,19 @@ final class PTTEngine {
 
     func addContact(uri: String) throws {
         let card = try ContactCard(uri: uri)
-        queue.async { [self] in addContact(card) }
+        queue.async { [self] in
+            if isBlocked(card.id) {
+                emit(.message("\(card.name.isEmpty ? "This person" : card.name) is blocked. Unblock them in Settings › Blocked people first."))
+                return
+            }
+            addContact(card)
+        }
     }
 
     /// `forwarded`: the card came from someone else (a group invite). Its relay inbox was meant
     /// for whoever it was first given to, so it isn't used: they send us their own.
     private func addContact(_ card: ContactCard, announce: Bool = true, forwarded: Bool = false) {
-        guard card.id != identity.id else { return }
+        guard card.id != identity.id, !isBlocked(card.id) else { return }
         if let i = state.contacts.firstIndex(where: { $0.id == card.id }) {
             let mailbox = state.contacts[i].reachability.relayMailbox
             state.contacts[i].apply(card: card)
@@ -2195,13 +2207,74 @@ final class PTTEngine {
 
     func removeContact(_ id: IdentityID) {
         queue.async { [self] in
-            state.contacts.removeAll { $0.id == id }
-            state.channels.removeAll { $0.kind == .direct && $0.members == [id] }
-            prekeys.oneTime.revoke(id)   // the keys we issued them: nobody else may use them
-            saveOneTimeKeys()
-            for i in state.channels.indices { state.channels[i].members.removeAll { $0 == id } }
+            guard contact(id: id) != nil else { return }
+            dropContact(id)
+        }
+    }
+
+    /// Takes someone out of everything: contacts, our private channel, the one-time keys we
+    /// issued them, and every talk group we share (as a removal with a rekey, like
+    /// `removeMember`, so a member who missed it doesn't put them back).
+    private func dropContact(_ id: IdentityID) {
+        let sender = id.senderID
+        state.contacts.removeAll { $0.id == id }
+        state.channels.removeAll { $0.kind == .direct && $0.members == [id] }
+        state.settings.priorityContacts.removeAll { $0 == id }
+        state.peerQuiet.removeAll { $0.id == id }
+        state.contactProtocols[id] = nil
+        prekeys.oneTime.revoke(id)   // the keys we issued them: nobody else may use them
+        saveOneTimeKeys()
+        links[sender] = nil
+        lastPath[sender] = nil
+        lastReceipt[sender] = nil
+        receiptSenders.remove(sender)
+        save()
+        for i in state.channels.indices where state.channels[i].kind == .group && state.channels[i].members.contains(id) {
+            removeFromGroup(at: i, member: id)
+        }
+    }
+
+    // MARK: - Blocking
+
+    private func isBlocked(_ id: IdentityID) -> Bool { state.blocked.contains { $0.id == id } }
+
+    /// Blocks someone until `unblock`: they're dropped as a contact and from every group we
+    /// share, and nothing they send is accepted by any path (live, push or relay, either
+    /// protocol; the extension and the watch get the list too). They aren't told. They can't
+    /// come back by link, by someone's group invite, or by scanning one of our group codes.
+    func block(_ id: IdentityID) {
+        queue.async { [self] in blockNow(id, name: nil) }
+    }
+
+    /// Blocks whoever sent a join request, which is also turned down for good.
+    func blockJoinRequest(_ requestID: Data) {
+        queue.async { [self] in
+            guard let held = heldJoins.first(where: { $0.key == requestID }) else { return }
+            heldJoins.removeAll { $0.key == requestID }
+            state.deniedJoins = Array((state.deniedJoins + [requestID]).suffix(100))
+            if isBlocked(held.card.id) { save() } else { blockNow(held.card.id, name: held.card.name) }
+        }
+    }
+
+    /// Lets them be added again (they still have to pair with us, or send their link).
+    func unblock(_ id: IdentityID) {
+        queue.async { [self] in
+            state.blocked.removeAll { $0.id == id }
             save()
         }
+    }
+
+    private static let maxBlocked = 500
+
+    private func blockNow(_ id: IdentityID, name: String?) {
+        guard id != identity.id, !isBlocked(id) else { return }
+        let known = contact(id: id)?.name ?? name ?? ""
+        let shown = known.isEmpty ? "Someone" : known
+        state.blocked.append(BlockedPerson(id: id, name: shown, date: Date()))
+        if state.blocked.count > PTTEngine.maxBlocked { state.blocked.removeFirst(state.blocked.count - PTTEngine.maxBlocked) }
+        heldJoins.removeAll { $0.card.id == id }
+        dropContact(id)   // saves, which also rebuilds `blockedSenders`
+        emit(.message("\(shown) is blocked"))
     }
 
     func createGroup(name: String, members: [IdentityID]) {
@@ -2272,13 +2345,20 @@ final class PTTEngine {
         queue.async { [self] in
             guard let i = channelIndex[groupID], state.channels[i].kind == .group,
                   state.channels[i].members.contains(member) else { return }
-            state.channels[i].members.removeAll { $0 == member }
-            let removal = GroupRemoval(member: member, epoch: state.channels[i].keys.epoch &+ 1)
-            state.channels[i].removed = Array(((state.channels[i].removed ?? []).filter { $0.member != member } + [removal])
-                .suffix(GroupRemoval.maxKept))
-            rekeyGroup(at: i)
-            emit(.message("\(contact(id: member)?.name ?? "They") can no longer hear \(state.channels[i].name)"))
+            let name = contact(id: member)?.name ?? "They"
+            removeFromGroup(at: i, member: member)
+            emit(.message("\(name) can no longer hear \(state.channels[i].name)"))
         }
+    }
+
+    /// Takes a member out of a group: remembered as a removal (PROTOCOL.md §5.2), so a member
+    /// who missed it doesn't put them back, and rekeyed for everyone left.
+    private func removeFromGroup(at i: Int, member: IdentityID) {
+        state.channels[i].members.removeAll { $0 == member }
+        let removal = GroupRemoval(member: member, epoch: state.channels[i].keys.epoch &+ 1)
+        state.channels[i].removed = Array(((state.channels[i].removed ?? []).filter { $0.member != member } + [removal])
+            .suffix(GroupRemoval.maxKept))
+        rekeyGroup(at: i)
     }
 
     /// A new group key at the next epoch, sealed to every remaining member.
@@ -2512,7 +2592,7 @@ final class PTTEngine {
         guard let opened = GroupJoin.open(packet, codes: liveJoinCodes, maxAge: relayed ? Relay.lifetime : 600),
               let group = channel(opened.code.groupID), group.kind == .group else { return }
         let card = opened.join.card
-        guard card.id != identity.id else { return }
+        guard card.id != identity.id, !isBlocked(card.id) else { return }
         let key = group.id.bytes + card.id.bytes
         if group.members.contains(card.id) {
             // Already let in; the key hasn't reached them yet: send it to them again, but at most
@@ -2618,7 +2698,7 @@ final class PTTEngine {
             addContact(card, announce: false, forwarded: card.id != inviter.id)
         }
         let removedIDs = Set(invite.removed.map(\.member))
-        let others = memberIDs.filter { $0 != identity.id && !removedIDs.contains($0) }
+        let others = memberIDs.filter { $0 != identity.id && !removedIDs.contains($0) && !isBlocked($0) }
         var group = Channel(kind: .group, name: invite.name, keys: invite.keys, members: others)
         group.removed = invite.removed.filter { $0.member != identity.id }
         group.keyAuthor = inviter.id
@@ -2662,6 +2742,8 @@ final class PTTEngine {
             members = Set(existing.members)
         }
         members.remove(identity.id)
+        // Someone we blocked is never in our copy of the group: nothing we send is sealed to them.
+        members = members.filter { !isBlocked($0) }
 
         // Removals: ours and theirs. One is lifted only by a newer key we take, sent by someone
         // other than the removed member, that lists them again (they were added back).
@@ -3558,6 +3640,7 @@ final class PTTEngine {
     private func rebuildIndexes() {
         contactsBySender = Dictionary(state.contacts.enumerated().map { ($1.senderID, $0) }, uniquingKeysWith: { a, _ in a })
         channelIndex = Dictionary(state.channels.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        blockedSenders = Set(state.blocked.map { $0.id.senderID })
     }
 
     /// Persists the state (encoded here, written off this queue) and shows it. The expensive
@@ -3603,7 +3686,8 @@ final class PTTEngine {
                   contacts: state.contacts.map(\.forSync), channels: state.channels,
                   selectedChannel: state.settings.selectedChannel,
                   relayMailbox: relayMailbox, pushKey: pushKey, oneTimeKeys: prekeys.oneTime,
-                  contactProtocols: state.contactProtocols)
+                  contactProtocols: state.contactProtocols,
+                  blocked: state.blocked.isEmpty ? nil : state.blocked.map(\.id))
     }
 
     /// Shares what the notification service extension needs to open relayed messages (our keys,
@@ -3782,6 +3866,7 @@ final class PTTEngine {
                                members: (group?.members ?? []).compactMap { self.contact(id: $0)?.name })
         }
         snapshot.peerQuiet = Dictionary(state.peerQuiet.map { ($0.id, $0.breaksThrough) }, uniquingKeysWith: { a, _ in a })
+        snapshot.blocked = state.blocked
         if let last = disk.replay {
             snapshot.replayable = ReplayableInfo(talker: last.talker, seconds: last.seconds, date: last.date)
         }

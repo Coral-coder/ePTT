@@ -388,7 +388,7 @@ final class WatchEngine {
         self.processor = processor
         noteOpened(inbound)
         let sender = inbound.header.senderID
-        guard let contact = contact(sender), let transport else { return }
+        guard !sync.isBlocked(sender), let contact = contact(sender), let transport else { return }
         let burst = inbound.header.messageID
         switch inbound.message {
         case .hello(let hello):
@@ -502,6 +502,7 @@ final class WatchEngine {
                 memberLookup: { id in sync.contacts.first { $0.senderID == id }?.identity },
                 pairSecret: sync.pairSecrets) else { continue }
             noteOpened(inbound)
+            if sync.isBlocked(inbound.header.senderID) { continue }
             switch inbound.message {
             case .burstStart(let s):
                 start = s

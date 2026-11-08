@@ -156,11 +156,22 @@ struct PersistedState: Codable {
     /// GROUP_LEAVE) until we scan the group's code again: otherwise a member who missed the
     /// leave, or an old invite in the relay, would quietly put us back.
     var leftGroups: [ChannelID] = []
+    /// People we blocked: nothing from them is accepted on any path, they're out of the groups
+    /// we share, and they can't be added back (by link or by someone's invite) until unblocked.
+    var blocked: [BlockedPerson] = []
 }
 
 struct PeerQuiet: Codable, Equatable {
     var id: IdentityID
     var breaksThrough: Bool
+}
+
+/// Someone blocked (Settings › Blocked people). The name is what they called themselves when
+/// they were blocked; they're no longer a contact.
+struct BlockedPerson: Codable, Equatable, Identifiable {
+    var id: IdentityID
+    var name: String
+    var date: Date
 }
 
 enum Store {
@@ -301,6 +312,7 @@ extension PersistedState {
         peerQuiet = (try? c.decodeIfPresent([PeerQuiet].self, forKey: .peerQuiet)) ?? []
         contactProtocols = (try? c.decodeIfPresent([IdentityID: UInt8].self, forKey: .contactProtocols)) ?? [:]
         leftGroups = (try? c.decodeIfPresent([ChannelID].self, forKey: .leftGroups)) ?? []
+        blocked = (try? c.decodeIfPresent(Lossy<BlockedPerson>.self, forKey: .blocked))?.items ?? []
     }
 }
 

@@ -69,7 +69,10 @@ struct PairView: View {
                 Label("Optical handshake", systemImage: "iphone.radiowaves.left.and.right")
             }
             if let uri {
-                ShareLink(item: uri) { Label("Share my link", systemImage: "square.and.arrow.up") }
+                ShareLink(item: uri, subject: Text("Add me on NXTPTT"),
+                          message: Text("Add me on NXTPTT, the encrypted walkie-talkie. Install it, then open this link on your phone.")) {
+                    Label("Share my link", systemImage: "square.and.arrow.up")
+                }
             }
             Button {
                 creatingGroup = true
@@ -205,7 +208,11 @@ struct ContactRow: View {
 struct ContactDetailView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     let contact: Contact
+    @State private var showDiagnostics = false
+    @State private var confirmingBlock = false
+    @State private var confirmingReport = false
 
     var body: some View {
         Form {
@@ -282,38 +289,68 @@ struct ContactDetailView: View {
                     .font(NX.body(13))
             }
             .nxRows()
-            Section {
-                let session = model.directChannel(for: contact)?.session
-                LabeledContent("Session epoch", value: session.map { "\($0.epoch) · sending \($0.sendEpoch)" } ?? "none")
-                LabeledContent("Key exchange", value: session?.hasPendingOffer == true ? "waiting for their answer" : "idle")
-                LabeledContent("Their prekey", value: contact.reachability.prekey.map { "#\($0.id)" } ?? "none")
-                LabeledContent("Online now", value: model.snapshot.onlinePeers.contains(contact.id) ? "yes" : "no")
-                let log = model.snapshot.linkLog[contact.id] ?? []
-                if log.isEmpty {
-                    Text("Nothing logged since the app started.").font(NX.body(13)).foregroundStyle(NX.textDim)
-                } else {
-                    ForEach(Array(log.suffix(15).enumerated().reversed()), id: \.offset) { _, line in
-                        Text(line).font(.caption2.monospaced()).foregroundStyle(NX.textDim)
+            if showDiagnostics {
+                Section {
+                    let session = model.directChannel(for: contact)?.session
+                    LabeledContent("Session epoch", value: session.map { "\($0.epoch) · sending \($0.sendEpoch)" } ?? "none")
+                    LabeledContent("Key exchange", value: session?.hasPendingOffer == true ? "waiting for their answer" : "idle")
+                    LabeledContent("Their prekey", value: contact.reachability.prekey.map { "#\($0.id)" } ?? "none")
+                    LabeledContent("Online now", value: model.snapshot.onlinePeers.contains(contact.id) ? "yes" : "no")
+                    let log = model.snapshot.linkLog[contact.id] ?? []
+                    if log.isEmpty {
+                        Text("Nothing logged since the app started.").font(NX.body(13)).foregroundStyle(NX.textDim)
+                    } else {
+                        ForEach(Array(log.suffix(15).enumerated().reversed()), id: \.offset) { _, line in
+                            Text(line).font(.caption2.monospaced()).foregroundStyle(NX.textDim)
+                        }
+                        Button {
+                            UIPasteboard.general.string = (["\(contact.name): epoch \(session?.epoch ?? 0), sending \(session?.sendEpoch ?? 0)"] + log)
+                                .joined(separator: "\n")
+                        } label: { Label("Copy link details", systemImage: "doc.on.doc") }
                     }
+                    Button(role: .destructive) { model.engine.resetLink(with: contact.id) } label: {
+                        Label("Reset secure link", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                } header: {
+                    SectionCaption(text: "Link details")
+                }
+                .nxRows()
+                Section {
+                    LabeledContent("Background wake", value: contact.isWakeable ? "Yes" : "No")
+                    ForEach(contact.reachability.candidates, id: \.self) { candidate in
+                        Text(candidate.description).font(.caption.monospaced()).foregroundStyle(NX.textDim)
+                    }
+                } header: {
+                    SectionCaption(text: "Reachability")
+                }
+                .nxRows()
+            } else {
+                Section {
                     Button {
-                        UIPasteboard.general.string = (["\(contact.name): epoch \(session?.epoch ?? 0), sending \(session?.sendEpoch ?? 0)"] + log)
-                            .joined(separator: "\n")
-                    } label: { Label("Copy link details", systemImage: "doc.on.doc") }
+                        showDiagnostics = true
+                    } label: {
+                        Label("Show link diagnostics", systemImage: "waveform.path.ecg")
+                    }
+                } footer: {
+                    Text("Key exchange state, addresses and a log of the link, for when something isn't connecting.")
                 }
-                Button(role: .destructive) { model.engine.resetLink(with: contact.id) } label: {
-                    Label("Reset secure link", systemImage: "arrow.triangle.2.circlepath")
-                }
-            } header: {
-                SectionCaption(text: "Link details")
+                .nxRows()
             }
-            .nxRows()
             Section {
-                LabeledContent("Background wake", value: contact.isWakeable ? "Yes" : "No")
-                ForEach(contact.reachability.candidates, id: \.self) { candidate in
-                    Text(candidate.description).font(.caption.monospaced()).foregroundStyle(NX.textDim)
+                Button(role: .destructive) {
+                    confirmingBlock = true
+                } label: {
+                    Label("Block \(contact.name)", systemImage: "hand.raised")
+                }
+                Button(role: .destructive) {
+                    confirmingReport = true
+                } label: {
+                    Label("Report \(contact.name)", systemImage: "exclamationmark.bubble")
                 }
             } header: {
-                SectionCaption(text: "Reachability")
+                SectionCaption(text: "Safety")
+            } footer: {
+                Text("Blocking drops everything \(contact.name) sends, by every path, and takes them out of the talk groups you share. They aren't told. Undo it in Settings › Blocked people. Reporting blocks them too and opens an email to the developer; NXTPTT keeps no copy of what anyone said, so blocking is what stops them.")
             }
             .nxRows()
             Section {
@@ -321,6 +358,8 @@ struct ContactDetailView: View {
                     model.engine.removeContact(contact.id)
                     dismiss()
                 }
+            } footer: {
+                Text("Takes \(contact.name) out of your contacts and the talk groups you share. They can add you again with your link.")
             }
             .nxRows()
         }
@@ -328,6 +367,31 @@ struct ContactDetailView: View {
         .clearsTabBar()
         .navigationTitle(contact.name)
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Block \(contact.name)?", isPresented: $confirmingBlock, titleVisibility: .visible) {
+            Button("Block", role: .destructive) { block() }
+        } message: {
+            Text("Nothing they send will reach this phone, and they leave the talk groups you share. They aren't told. You can unblock them in Settings.")
+        }
+        .confirmationDialog("Report \(contact.name)?", isPresented: $confirmingReport, titleVisibility: .visible) {
+            Button("Block and email a report", role: .destructive) { report() }
+            Button("Block only", role: .destructive) { block() }
+        } message: {
+            Text("Reporting blocks \(contact.name) and opens an email to \(SupportLinks.email) with their safety number. Describe what happened in your own words: the app keeps no record of it.")
+        }
+    }
+
+    private func block() {
+        model.engine.block(contact.id)
+        dismiss()
+    }
+
+    /// Block, and an email to the developer with what the app can say about them (their name
+    /// and safety number); the rest is for the user to write.
+    private func report() {
+        if let url = SupportLinks.reportURL(name: contact.name, safetyNumber: model.engine.safetyNumber(with: contact.id)) {
+            openURL(url)
+        }
+        block()
     }
 }
 
@@ -341,19 +405,24 @@ struct AddContactView: View {
             ZStack {
                 GridBackground(horizon: 0.9, energy: 0.7, moving: false)
                 VStack(spacing: 16) {
-                    QRScannerView { code in
-                        if LinkScheme.normalize(code).hasPrefix(ContactCard.uriPrefix) {
-                            // Contacts pair by optical handshake now (or by link); contact QR codes are off.
-                            model.banner = "Add contacts with an optical handshake, or open the link they send you"
-                        } else {
-                            model.open(link: code)
+                    if CameraAccessNotice.isDenied {
+                        CameraAccessNotice(what: "talk-group codes")
+                            .frame(maxHeight: 360)
+                    } else {
+                        QRScannerView { code in
+                            if LinkScheme.normalize(code).hasPrefix(ContactCard.uriPrefix) {
+                                // Contacts pair by optical handshake now (or by link); contact QR codes are off.
+                                model.banner = "Add contacts with an optical handshake, or open the link they send you"
+                            } else {
+                                model.open(link: code)
+                            }
+                            dismiss()
                         }
-                        dismiss()
+                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(NX.cyan, lineWidth: 2))
+                        .neonGlow(NX.cyan, radius: 10)
+                        .frame(maxHeight: 360)
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(NX.cyan, lineWidth: 2))
-                    .neonGlow(NX.cyan, radius: 10)
-                    .frame(maxHeight: 360)
 
                     Text("Scan a talk group's code, or paste an nxtptt:// link")
                         .font(NX.body(14))
