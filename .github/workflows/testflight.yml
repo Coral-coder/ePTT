@@ -161,8 +161,10 @@ jobs:
             if [ -n "$EPTT_BUNDLE_ID" ]; then echo "EPTT_BUNDLE_ID = $EPTT_BUNDLE_ID"; fi
             echo "CODE_SIGN_STYLE = Automatic"
           } > Config/Secrets.xcconfig
-          # The push key gives live Push to Talk wakes (docs/SETUP.md, section 3). TestFlight builds
-          # only reach your testers, so it is bundled whenever both secrets are present.
+          # The push key gives live Push to Talk wakes (docs/SETUP.md, section 3). It is bundled
+          # whenever both secrets are present, in TestFlight and App Store builds alike: without it,
+          # people who install from the App Store could only reach each other through the relay.
+          # The key can be rotated at any time (docs/SETUP.md, "Rotating the push key").
           if [ -n "$APNS_KEY_P8" ] && [ -n "$APNS_KEY_ID" ]; then
             if ! printf '%s' "$APNS_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
               echo "::error::APNS_KEY_P8 must be the whole .p8 file, including the BEGIN/END PRIVATE KEY lines"; exit 1

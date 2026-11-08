@@ -89,16 +89,34 @@ The screen then shows a QR code. Friends scan it from **Contacts → Add**, or
 you send them the link. The key lives in each phone's Keychain and never
 appears in the published app.
 
-**Or bundle it into your own builds (nobody has to handle it).** Put the file
+**Or bundle it into the build (what the published app does).** Put the file
 at `Config/APNsAuthKey.p8` and set `EPTT_APNS_TEAM_ID` and `EPTT_APNS_KEY_ID`
-in `Secrets.xcconfig`. Every build you archive in Xcode then carries it, and
-the Push key screen isn't needed. Both files are git-ignored. Anyone who has
-the IPA could extract the key, so restrict it to your bundle ID (step 1.4).
+in `Secrets.xcconfig`; the TestFlight workflow does this from the `APNS_KEY_P8`
+and `APNS_KEY_ID` secrets for every build, TestFlight and App Store alike. Every
+such build carries the key, so two strangers who install from the App Store can
+wake each other's phones without ever seeing the Push key screen. Both files
+are git-ignored. Anyone who has the IPA could extract the key, so restrict it
+to your bundle ID (step 1.4).
 
 What a leaked key allows: sending pushes to NXTPTT users whose push tokens the
 holder knows. Tokens only travel inside encrypted NXTPTT traffic and in contact
-QR codes. A leaked key cannot decrypt or forge audio. If it leaks, revoke the
-key in the portal and share a new one.
+QR codes. A leaked key cannot decrypt or forge audio, and a forged push carries
+no packet the app will open; the one thing it can do is put text on the lock
+screen under the app's name. That is the accepted trade for an app that works
+out of the box; if it is ever abused, rotate the key.
+
+### Rotating the push key
+
+1. In the developer portal, **Keys → +**, enable *Apple Push Notifications
+   service (APNs)*, restrict it to the NXTPTT bundle ID, and download the new
+   `.p8`. Do **not** revoke the old key yet.
+2. Replace the GitHub secrets `APNS_KEY_P8` (the whole file) and `APNS_KEY_ID`.
+3. Ship a build. Phones on it push with the new key; phones on older builds
+   keep pushing with the old one, and both are accepted by APNs.
+4. Once your users have updated, revoke the old key in the portal. Older
+   builds then lose live wakes (messages still arrive through the relay) until
+   they update. Nothing else on the account uses this key, so nothing else is
+   affected.
 
 ## 4. Ad-hoc distribution from GitHub Pages
 
