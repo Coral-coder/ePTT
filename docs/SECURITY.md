@@ -190,9 +190,9 @@ notification extension and the watch, which all hold the list), is never added b
 a link, a group invite or a group code, and is filtered out of every member list received
 later, so nothing sent is sealed to them even if another member re-admits them. They are
 not told. What blocking can't stop: a blocked person who still holds this device's push
-token can make the phone show a generic "Open NXTPTT" notification with no content until
-iOS issues a new token, and can post undecryptable records into the relay inbox, which are
-deleted unread.
+token (until iOS issues a new one) or its relay inbox name can make the phone show a
+generic "Open NXTPTT" notification with no content, by pushing or by posting a record the
+extension can't open; such records are deleted unread.
 
 ### 4.7 Verification
 

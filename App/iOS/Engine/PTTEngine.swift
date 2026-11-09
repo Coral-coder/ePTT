@@ -2368,6 +2368,7 @@ final class PTTEngine {
         // group can't be rekeyed, and needs to be made again.
         guard old.epoch < UInt16.max else {
             log.error("A talk group reached its last epoch")
+            save()   // the member list may just have changed (removeFromGroup)
             return
         }
         state.channels[i].previousKeys = old
