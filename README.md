@@ -2,15 +2,23 @@
 
 NXTPTT is the app's name (bundle ID `com.lightwave.chirp`); the repository is still called ePTT.
 
-Nextel-style push-to-talk for iPhone and Apple Watch, with **no server**.
+Nextel-style push-to-talk for iPhone, iPad and Apple Watch, with **no server**.
+iOS 26 / watchOS 26.
 
-- **Pair by QR code.** Each device makes its own cryptographic identity, and
-  contact QR codes carry signed public keys.
-- **Direct calls and talk groups**, end-to-end encrypted (X25519, Ed25519,
-  ChaCha20-Poly1305).
-- **Fresh keys for every transmission, with forward secrecy.** Signed
-  prekeys rotate daily and old ones are deleted, so recorded traffic stays
-  unreadable later. Also authenticated encryption and replay protection.
+- **Pair in person or by link.** Each device makes its own cryptographic
+  identity. Two phones pair with an optical handshake (each shows an animated
+  code, the other's front camera reads it; both exchange signed contact cards
+  and show the same 6-digit safety code), or by sharing an `nxtptt://contact/…`
+  link, which stays unverified until safety numbers are compared.
+- **Direct calls and talk groups**, end-to-end encrypted (AES-256-GCM,
+  HKDF-SHA-384, Ed25519, X25519, with a hybrid ML-KEM-1024 + X25519
+  post-quantum key exchange rekeyed daily).
+- **Fresh keys for every transmission, with forward secrecy.** Every
+  transmission gets a random key sealed to each recipient's one-time prekey
+  plus the session secret, so recorded traffic stays unreadable later. Packet
+  headers are encrypted and padded. Also authenticated encryption and replay
+  protection. No independent audit yet; see
+  [docs/SECURITY.md](docs/SECURITY.md).
 - **Picks the best route automatically:**
   - nearby over Bluetooth or peer-to-peer Wi-Fi, with no network at all
   - the same Wi-Fi
@@ -34,8 +42,10 @@ plus Apple's infrastructure (push notifications and iCloud).
 | Doc | What's in it |
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Design, iOS background constraints, security model, roadmap |
-| [docs/PROTOCOL.md](docs/PROTOCOL.md) | Byte-level wire protocol v1 |
-| [docs/SETUP.md](docs/SETUP.md) | Apple Developer setup, push key, ad-hoc distribution via GitHub Pages |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | Byte-level wire protocol, version 2 (with the protocol-1 fallback for contacts on older builds) |
+| [docs/SECURITY.md](docs/SECURITY.md) | Threat model, key hierarchy, what each mechanism gives and its limits |
+| [docs/SETUP.md](docs/SETUP.md) | Apple Developer setup, push key, TestFlight, export compliance, ad-hoc distribution via GitHub Pages |
+| [docs/PRIVACY.md](docs/PRIVACY.md), [docs/SUPPORT.md](docs/SUPPORT.md) | Privacy policy and user support |
 
 ## Layout
 
@@ -51,7 +61,7 @@ project.yml          XcodeGen project definition
 
 ## Build
 
-Open **`NXTPTT.xcodeproj`** in Xcode 16 or later. Then:
+Open **`NXTPTT.xcodeproj`** in Xcode 26 or later. Then:
 
 1. Select the **NXTPTT** target, open *Signing & Capabilities* and pick your
    team. Do the same for **NXTPTTWatch**.
@@ -69,7 +79,8 @@ The protocol vectors are checked with
 
 ## Status
 
-This is v0.1. The core protocol is unit-tested and pinned to the reference
-vectors. The apps build in CI but have not yet been tested on real devices.
-The first things to check on hardware are Opus encoding, PushToTalk wakes,
-and NAT traversal on cellular.
+The core protocol (version 2) is unit-tested and pinned to the reference
+vectors, and the apps are in TestFlight. Contacts still on an older build are
+spoken to in protocol 1 ("OLDER APP" badge) until their post-quantum link is
+up; see docs/PROTOCOL.md §10. The cryptography has not been independently
+audited. Report security issues to Coral-coder@proton.me.
