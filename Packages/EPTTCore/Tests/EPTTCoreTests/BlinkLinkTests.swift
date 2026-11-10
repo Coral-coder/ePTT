@@ -19,8 +19,14 @@ final class BlinkLinkTests: XCTestCase {
         }
     }
 
-    private func profile() -> Data {
-        LightProfile(identity: LocalIdentity.generate().publicIdentity, name: "", relayMailbox: .random(count: 16)).encoded
+    /// A profile from seeded bytes: the payload's bit pattern is part of what the link has to
+    /// cope with, so it must be the same every run too (a fresh identity each time made this
+    /// suite pass or fail by the luck of the draw).
+    private func profile(seed: UInt64) -> Data {
+        var rng = SplitMix64(seed: seed)
+        func bytes(_ n: Int) -> Data { Data((0..<n).map { _ in UInt8.random(in: 0...255, using: &rng) }) }
+        let identity = try! LocalIdentity(signingSeed: bytes(32), keyAgreementSeed: bytes(32))
+        return LightProfile(identity: identity.publicIdentity, name: "", relayMailbox: bytes(16)).encoded
     }
 
     private func run(peer: [[Bool]], own: [[Bool]], seconds: Double, ownBrightness: Double, noise: Double) -> [BlinkLink.Receiver.Event] {
@@ -49,14 +55,14 @@ final class BlinkLinkTests: XCTestCase {
     }
 
     func testReadsAProfileByFlashlight() {
-        let theirs = profile(), mine = profile()
+        let theirs = profile(seed: 1), mine = profile(seed: 2)
         let events = run(peer: [BlinkLink.dataLoop(payload: theirs)], own: [BlinkLink.dataLoop(payload: mine)],
                          seconds: 100, ownBrightness: 80, noise: 3)
         XCTAssertTrue(events.contains(.payload(theirs)), "events: \(events)")
     }
 
     func testCancelsOwnReflectionBrighterThanTheirLight() {
-        let theirs = profile(), mine = profile()
+        let theirs = profile(seed: 3), mine = profile(seed: 4)
         let events = run(peer: [BlinkLink.dataLoop(payload: theirs), BlinkLink.ackLoop(for: mine)],
                          own: [BlinkLink.dataLoop(payload: mine)], seconds: 100, ownBrightness: 140, noise: 5)
         XCTAssertTrue(events.contains(.payload(theirs)), "events: \(events)")
