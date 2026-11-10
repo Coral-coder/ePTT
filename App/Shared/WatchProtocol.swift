@@ -74,6 +74,9 @@ struct WatchSync: Codable, Equatable {
     var contactProtocols: [IdentityID: UInt8]?
     /// People blocked on the phone: nothing from them is opened here either.
     var blocked: [IdentityID]?
+    /// Whether a talk-group code of ours is live: only then can an unopenable packet be a
+    /// join request worth announcing as one.
+    var joinCodesLive: Bool?
 }
 
 extension WatchSync {

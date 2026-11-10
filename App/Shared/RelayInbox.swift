@@ -210,6 +210,8 @@ enum RelayInbox {
         var codec: UInt8 = 0
         var sampleRate: UInt32 = 0
         var frameMilliseconds: UInt8 = 0
+        /// Who sent it, so blocking them removes what was held (older entries: unknown).
+        var sender: SenderID? = nil
     }
 
     static let heldLifetime: TimeInterval = 24 * 3600

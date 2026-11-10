@@ -102,10 +102,12 @@ wipes the watch's copy.
 tap **Block them** on its screen). It holds until you unblock: nothing from that person
 reaches you on any path (live, push or relay), they are removed from groups you share on
 your side, and they can't add you again by link, group invite or group code. They aren't
-told. **Settings › Blocked people** lists them and has **Unblock**. One thing blocking
-can't stop: a blocked person who still has your phone's push token (until iOS issues a
-new one) or your relay inbox name can make your phone show a plain "Open NXTPTT"
-notification with no content in it. Nothing they say gets through.
+told, and messages of theirs held under Do Not Disturb are deleted. **Settings › Blocked
+people** lists them and has **Unblock**. One thing blocking can't stop: a blocked person
+who still has your phone's push token (until iOS issues a new one) or your relay inbox
+name can make your phone show a notification with fixed words and nothing of theirs in it
+("Open NXTPTT to see what's new", or, while one of your group codes is live, that someone
+may have scanned it). Nothing they say gets through.
 
 **Report** (next to Block) blocks the person and opens an email to Coral-coder@proton.me
 with their safety number filled in. NXTPTT keeps no record of what anyone said and the

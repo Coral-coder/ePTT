@@ -399,13 +399,14 @@ struct AddContactView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var pasted = ""
+    @State private var cameraDenied = CameraAccessNotice.isDenied
 
     var body: some View {
         NavigationStack {
             ZStack {
                 GridBackground(horizon: 0.9, energy: 0.7, moving: false)
                 VStack(spacing: 16) {
-                    if CameraAccessNotice.isDenied {
+                    if cameraDenied {
                         CameraAccessNotice(what: "talk-group codes")
                             .frame(maxHeight: 360)
                     } else {
@@ -447,6 +448,9 @@ struct AddContactView: View {
             .navigationTitle("Join a group")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            cameraDenied = CameraAccessNotice.isDenied
         }
         .preferredColorScheme(.dark)
     }

@@ -1773,7 +1773,8 @@ final class PTTEngine {
                 RelayInbox.hold(.init(id: UUID().uuidString, date: Date(), talker: finished.talker,
                                       channel: displayName(of: finished.channel), seconds: seconds, source: .frames,
                                       codec: finished.codec.rawValue, sampleRate: finished.sampleRate,
-                                      frameMilliseconds: UInt8(clamping: finished.frameMilliseconds)),
+                                      frameMilliseconds: UInt8(clamping: finished.frameMilliseconds),
+                                      sender: finished.sender),
                                 audio: RelayInbox.encodeFrames(finished.recorded))
                 logTransfer(TransferRecord(date: Date(), outgoing: false, channel: displayName(of: finished.channel),
                                            seconds: seconds,
@@ -2228,6 +2229,14 @@ final class PTTEngine {
         lastPath[sender] = nil
         lastReceipt[sender] = nil
         receiptSenders.remove(sender)
+        // A burst of theirs still playing stops now, and messages held for them under Do Not
+        // Disturb won't play later.
+        if let r = rx, r.sender == sender, !r.isReplay, r.heldID == nil { stopReception(playEndTone: false) }
+        heldQueue.removeAll { $0.sender == sender }
+        for item in RelayInbox.heldMessages() where item.sender == sender {
+            RelayInbox.removeHeld(item.id)
+            diskCache = nil
+        }
         save()
         for i in state.channels.indices where state.channels[i].kind == .group && state.channels[i].members.contains(id) {
             removeFromGroup(at: i, member: id)
@@ -2256,10 +2265,12 @@ final class PTTEngine {
         }
     }
 
-    /// Lets them be added again (they still have to pair with us, or send their link).
+    /// Lets them be added again (they still have to pair with us, send their link, or scan a
+    /// group code of ours; the join requests we turned down are forgotten with the block).
     func unblock(_ id: IdentityID) {
         queue.async { [self] in
             state.blocked.removeAll { $0.id == id }
+            state.deniedJoins.removeAll { Data($0.suffix(id.bytes.count)) == id.bytes }
             save()
         }
     }
@@ -2268,17 +2279,22 @@ final class PTTEngine {
 
     private func blockNow(_ id: IdentityID, name: String?) {
         guard id != identity.id, !isBlocked(id) else { return }
+        guard state.blocked.count < PTTEngine.maxBlocked else {
+            emit(.message("The blocked list is full (\(PTTEngine.maxBlocked)). Unblock someone first."))
+            return
+        }
         let known = contact(id: id)?.name ?? name ?? ""
         let shown = known.isEmpty ? "Someone" : known
         state.blocked.append(BlockedPerson(id: id, name: shown, date: Date()))
-        if state.blocked.count > PTTEngine.maxBlocked { state.blocked.removeFirst(state.blocked.count - PTTEngine.maxBlocked) }
         heldJoins.removeAll { $0.card.id == id }
+        state.pendingJoins = pendingJoinCodes.filter { $0.inviter.id != id }.map(\.encoded)
         dropContact(id)   // saves, which also rebuilds `blockedSenders`
         emit(.message("\(shown) is blocked"))
     }
 
     func createGroup(name: String, members: [IdentityID]) {
         queue.async { [self] in
+            let members = members.filter { !isBlocked($0) && contact(id: $0) != nil }
             let channel = Channel(kind: .group, name: name, keys: .newGroup(), members: members)
             state.channels.append(channel)
             state.settings.selectedChannel = channel.id
@@ -2509,6 +2525,10 @@ final class PTTEngine {
                 emit(.message("You're already in \(code.groupName)"))
                 return
             }
+            if isBlocked(code.inviter.id) {
+                emit(.message("\(code.inviter.name.isEmpty ? "The inviter" : code.inviter.name) is blocked. Unblock them in Settings › Blocked people first."))
+                return
+            }
             // Scanning the code again is how someone rejoins a group they left.
             state.leftGroups.removeAll { $0 == code.groupID }
             // The inviter becomes a contact (their phone sends us the group key), but the group,
@@ -2637,6 +2657,7 @@ final class PTTEngine {
 
     /// Adds them as a contact and group member, and sends the group key to everyone, them included.
     private func admit(_ card: ContactCard, to groupID: ChannelID) {
+        guard !isBlocked(card.id) else { return }
         addContact(card)
         guard let i = channelIndex[groupID] else { return }
         let isNew = !state.channels[i].members.contains(card.id)
@@ -2700,8 +2721,13 @@ final class PTTEngine {
         }
         let removedIDs = Set(invite.removed.map(\.member))
         let others = memberIDs.filter { $0 != identity.id && !removedIDs.contains($0) && !isBlocked($0) }
+        // The inviter sealed this key to everyone it lists, so a blocked person on the list holds
+        // it: they're recorded as removed, and the key is replaced (below) before it's used.
+        let blockedListed = memberIDs.filter { $0 != identity.id && isBlocked($0) && !removedIDs.contains($0) }
         var group = Channel(kind: .group, name: invite.name, keys: invite.keys, members: others)
-        group.removed = invite.removed.filter { $0.member != identity.id }
+        group.removed = Array((invite.removed.filter { $0.member != identity.id }
+                               + blockedListed.map { GroupRemoval(member: $0, epoch: invite.keys.epoch &+ 1) })
+                              .suffix(GroupRemoval.maxKept))
         group.keyAuthor = inviter.id
         state.channels.append(group)
         if state.pendingJoins.contains(where: { (try? GroupJoinCode(encoded: $0))?.groupID == invite.keys.channelID }) {
@@ -2710,6 +2736,7 @@ final class PTTEngine {
             state.settings.selectedChannel = invite.keys.channelID
         }
         save()
+        if !blockedListed.isEmpty, let i = channelIndex[group.id] { rekeyGroup(at: i) }
         publish()
         emit(.joinedGroup(invite.name))
     }
@@ -2751,7 +2778,13 @@ final class PTTEngine {
         var removals = existing.removed ?? []
         for r in invite.removed where r.member != identity.id && !removals.contains(r) { removals.append(r) }
         if adopt {
-            removals.removeAll { invited.contains($0.member) && invite.keys.epoch > $0.epoch && inviter.id != $0.member }
+            removals.removeAll { invited.contains($0.member) && invite.keys.epoch > $0.epoch && inviter.id != $0.member
+                                 && !isBlocked($0.member) }
+        }
+        // Someone we blocked stays removed whoever lists them: a record at the epoch after the
+        // key we keep, so the rekey below leaves them out for everyone (and says why).
+        for b in invited where b != identity.id && isBlocked(b) && !removals.contains(where: { $0.member == b }) {
+            removals.append(GroupRemoval(member: b, epoch: (adopt ? invite.keys.epoch : existing.keys.epoch) &+ 1))
         }
         let removedIDs = Set(removals.map(\.member))
         let droppedNow = Set(existing.members).intersection(removedIDs)
@@ -2768,6 +2801,8 @@ final class PTTEngine {
         let holders = adopt ? invited : Set(existing.members).union([identity.id])
         let mustRekey = !holders.isDisjoint(with: removedIDs) || !droppedNow.isEmpty
             || (adopt && gap == 0 && !members.isSubset(of: invited))
+            // The inviter handed our key (same epoch) to someone we blocked.
+            || (gap == 0 && invited.contains { isBlocked($0) })
 
         if adopt {
             state.channels[i].previousKeys = existing.keys
@@ -2931,7 +2966,13 @@ final class PTTEngine {
     /// verified: another screen in view could have been read first (`faceVerified` marks it once
     /// both phones confirmed the exchange).
     func addFacePaired(_ card: ContactCard) {
-        queue.async { [self] in addContact(card) }
+        queue.async { [self] in
+            if isBlocked(card.id) {
+                emit(.message("\(card.name.isEmpty ? "This person" : card.name) is blocked. Unblock them in Settings › Blocked people first."))
+                return
+            }
+            addContact(card)
+        }
     }
 
     /// The face-to-face handshake completed both ways with this card.
@@ -3688,7 +3729,8 @@ final class PTTEngine {
                   selectedChannel: state.settings.selectedChannel,
                   relayMailbox: relayMailbox, pushKey: pushKey, oneTimeKeys: prekeys.oneTime,
                   contactProtocols: state.contactProtocols,
-                  blocked: state.blocked.isEmpty ? nil : state.blocked.map(\.id))
+                  blocked: state.blocked.isEmpty ? nil : state.blocked.map(\.id),
+                  joinCodesLive: !liveJoinCodes.isEmpty)
     }
 
     /// Shares what the notification service extension needs to open relayed messages (our keys,

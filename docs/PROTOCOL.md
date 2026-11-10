@@ -289,9 +289,11 @@ and `epoch` = 1. Then:
   leaver remembers the group: it refuses later invites for it, answering each (at most
   hourly per sender) with another GROUP_LEAVE, until its user scans the group's code again.
 - A device whose user removes a contact, or blocks one, records a removal for them in
-  every group it shares with them and rekeys each. A blocked identity is also left out of
-  every member list the device receives afterwards (local policy: nothing is sent to it),
-  and nothing it sends is accepted on any path.
+  every group it shares with them and rekeys each. A blocked identity's removal is never
+  lifted on that device: an invite that lists them again adds a removal (if none stands)
+  and, if the key it carries reached them, the device rekeys; a new group whose list
+  includes them is joined with a removal recorded and rekeyed at once. Nothing a blocked
+  identity sends is accepted on any path (local policy, not a wire change).
 - Receivers keep the key of the one previous epoch, and accept packets under it,
   until the next rekey replaces it.
 

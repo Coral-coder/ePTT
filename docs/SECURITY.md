@@ -189,10 +189,14 @@ authenticated step on every path (live, push and relay; either protocol; in the 
 notification extension and the watch, which all hold the list), is never added back from
 a link, a group invite or a group code, and is filtered out of every member list received
 later, so nothing sent is sealed to them even if another member re-admits them. They are
-not told. What blocking can't stop: a blocked person who still holds this device's push
-token (until iOS issues a new one) or its relay inbox name can make the phone show a
-generic "Open NXTPTT" notification with no content, by pushing or by posting a record the
-extension can't open; such records are deleted unread.
+not told. A group key that reaches them anyway (another member re-admits them, or an
+invite to a new group lists them) is replaced at once, and their removal record is never
+lifted. Messages held for them under Do Not Disturb are deleted. What blocking can't stop:
+a blocked person who still holds this device's push token (until iOS issues a new one) or
+its relay inbox name can make the phone show a notification with fixed words and nothing
+of theirs in it ("Open NXTPTT to see what's new", or, while a talk-group code of ours is
+live, that someone may have scanned it), by pushing or by posting a record the extension
+can't open; such records are deleted unread.
 
 ### 4.7 Verification
 

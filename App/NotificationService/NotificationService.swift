@@ -25,8 +25,14 @@ final class NotificationService: UNNotificationServiceExtension {
             // app holds, so nothing here opens it. The app sorts it out when it next runs.
             if sync.map({ $0.unshield(packet) == nil && !$0.isLegacyFromContact(packet) }) ?? true {
                 RelayInbox.keepPushed(packet)
-                content.title = "Talk group request"
-                content.body = "Someone scanned your talk group code. Open NXTPTT to let them in."
+                if sync?.joinCodesLive ?? true {
+                    content.title = "Talk group request"
+                    content.body = "Someone scanned your talk group code. Open NXTPTT to let them in."
+                } else {
+                    // No code of ours is live, so it can't be a join request: an unverified push
+                    // (anyone holding a push key and our token can send one). Fixed words only.
+                    showGeneric(content)
+                }
                 deliver()
                 return
             }
@@ -103,8 +109,12 @@ final class NotificationService: UNNotificationServiceExtension {
             }
             // Group QR codes: someone asking to join, or the group key arriving for us.
             if RelayInbox.containsJoinRequest(payload, with: sync) {
-                content.title = "NXTPTT"
-                content.body = "Someone scanned your talk group code. Open NXTPTT to let them in."
+                if sync.joinCodesLive ?? true {
+                    content.title = "NXTPTT"
+                    content.body = "Someone scanned your talk group code. Open NXTPTT to let them in."
+                } else {
+                    self?.showGeneric(content)   // nothing of ours opens it and no code is live
+                }
                 return
             }
             if let invite = RelayInbox.groupInvite(in: payload, with: sync) {
@@ -129,7 +139,7 @@ final class NotificationService: UNNotificationServiceExtension {
             // Do Not Disturb: keep it on this phone, silently, and take it out of the relay now.
             if RelayInbox.loadQuiet().holds(message.sender) {
                 RelayInbox.hold(.init(id: record, date: Date(), talker: message.talker, channel: message.channel,
-                                      seconds: message.seconds, source: .relay), audio: payload)
+                                      seconds: message.seconds, source: .relay, sender: message.sender), audio: payload)
                 RelayInbox.markHeard(.init(record: record, talker: message.talker, channel: message.channel,
                                            seconds: message.seconds, sound: "", date: Date()))
                 await relay.delete(recordName: record)

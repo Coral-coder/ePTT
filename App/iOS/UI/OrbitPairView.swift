@@ -50,6 +50,9 @@ struct FacePairView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            cameraDenied = CameraAccessNotice.isDenied   // the system's own prompt was just answered
+        }
         .onAppear {
             guard !cameraDenied else { return }
             UIApplication.shared.isIdleTimerDisabled = true
