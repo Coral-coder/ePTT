@@ -409,17 +409,17 @@ public struct PairSession: Codable, Equatable {
     }
 
     /// Deletes expired epochs and abandoned offers.
-    /// A pending PAD offer from epoch 0 is not abandoned, however old (PADLINK.md §7.2): it is
-    /// the restart of a link that carries nothing until it completes, and every new attempt
-    /// would cost another link cell of a pad that only a meeting in person refills. It ends
-    /// when it is answered, when we answer the peer's offer, or when it is dropped
-    /// (`dropPendingOffer`, a user reset). A pad offer from a later epoch keeps the usual life.
     /// Epoch 0 is never deleted: it is derived from the two static keys, so deleting it buys no
     /// forward secrecy, and it is the only epoch under which a peer who lost its state (or reset
     /// the link) can reach us with a restart offer.
     /// The epoch the peer was last heard under is not deleted either, neither by age nor by the
     /// cap: while they still send under it, it is the one thing that lets us hear them. It goes
     /// the usual way once they are heard under a newer epoch.
+    /// A pending PAD offer from epoch 0 is not abandoned, however old (PADLINK.md §7.2): it is
+    /// the restart of a link that carries nothing until it completes, and every new attempt
+    /// would cost another link cell of a pad that only a meeting in person refills. It ends
+    /// when it is answered, when we answer the peer's offer, or when it is dropped
+    /// (`dropPendingOffer`, a user reset). A pad offer from a later epoch keeps the usual life.
     public mutating func expire(now: Date = Date()) {
         let inUse = sendEpoch, heard = heardEpoch
         func mustKeep(_ e: UInt16) -> Bool { e == 0 || e == inUse || e == heard }
@@ -534,7 +534,9 @@ public struct PairSession: Codable, Equatable {
 
     public enum OfferResult: Equatable {
         /// Send this accept back (plaintext of a PQ_ACCEPT). The session advanced, unless this
-        /// was a repeat of the offer already answered.
+        /// was a repeat of the offer already answered. If the offer was a pad offer, the peer's
+        /// link cell it consumed is the session's `answeredPadRef`: spend it in the pad book
+        /// after the session is saved and before the accept is sent.
         case reply(Data)
         /// Nothing to do (stale, older than the offer we already answered, or we win the
         /// tie-break).
@@ -725,12 +727,18 @@ public struct PairSession: Codable, Equatable {
     /// stands; the real accept can still complete it). An accept WITH pad fields for an offer
     /// that had none is refused the same way.
     ///
+    /// `established` is whether this contact's pad is established on this phone. Then an offer
+    /// of ours WITHOUT pad is completed only from an epoch at which the session is pad-seeded
+    /// (§7.3 rule 1, our own side of it: such an offer should have been dropped when the pad
+    /// became established, and whoever can break the key exchange could answer it).
+    ///
     /// **Order of writes (§6.3).** After `true` for a pad offer: write the session durably;
     /// then `PadBook.spendReserved(offerID:)` and write the pad file; only then send anything
     /// under the new epoch.
     @discardableResult
     public mutating func receive(accept: PQAccept, channelID: ChannelID, localID: IdentityID, peerID: IdentityID,
-                                 padCell: PadLinkCell? = nil, now: Date = Date()) throws -> Bool {
+                                 padCell: PadLinkCell? = nil, established: Bool = false,
+                                 now: Date = Date()) throws -> Bool {
         guard let p = pending, p.offerID == accept.offerID, p.baseEpoch == accept.baseEpoch,
               accept.baseEpoch == epoch, epoch < UInt16.max else { return false }
         var mask: Data?
@@ -746,6 +754,7 @@ public struct PairSession: Codable, Equatable {
         } else {
             // We offered without pad: an answer that claims one is not an answer to our offer.
             guard accept.padRef == nil, accept.padTag == nil else { return false }
+            if established, !isPadSeeded { return false }
         }
         // X25519 first: it throws on a low-order point, and then the ML-KEM private key must
         // not have touched the ciphertext that came with it. Otherwise one key could be made

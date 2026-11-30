@@ -19,7 +19,8 @@ final class PadRatchetTests: XCTestCase {
     /// One phone: its session with the other, its pad book, and whether it treats the pad as
     /// established. The methods do what the app does around the session (§6.2, §6.3).
     struct Phone {
-        let me: IdentityID
+        let identity: LocalIdentity
+        var me: IdentityID { identity.id }
         let peer: IdentityID
         let channel: ChannelID
         var session: PairSession
@@ -50,7 +51,7 @@ final class PadRatchetTests: XCTestCase {
         mutating func complete(_ accept: PQAccept, now: Date) throws -> Bool {
             let cell = session.pendingOfferID.flatMap { book.reservedLinkCell(for: $0) }
             let done = try session.receive(accept: accept, channelID: channel, localID: me, peerID: peer,
-                                           padCell: cell, now: now)
+                                           padCell: cell, established: established, now: now)
             if done { tidy() }
             return done
         }
@@ -88,8 +89,8 @@ final class PadRatchetTests: XCTestCase {
             XCTAssertTrue(lowBook.markSendUsable(index))
             XCTAssertTrue(highBook.markSendUsable(index))
         }
-        return Pair(low: Phone(me: lo.id, peer: hi.id, channel: a.id, session: try XCTUnwrap(a.session), book: lowBook),
-                    high: Phone(me: hi.id, peer: lo.id, channel: b.id, session: try XCTUnwrap(b.session), book: highBook))
+        return Pair(low: Phone(identity: lo, peer: hi.id, channel: a.id, session: try XCTUnwrap(a.session), book: lowBook),
+                    high: Phone(identity: hi, peer: lo.id, channel: b.id, session: try XCTUnwrap(b.session), book: highBook))
     }
 
     func ref(_ block: UInt16, _ cell: UInt8) -> PadRef { PadRef(block: block, cell: cell)! }
@@ -202,11 +203,12 @@ final class PadRatchetTests: XCTestCase {
     }
 
     /// The accept is refused (false, no error), and the session is byte for byte what it was.
-    func assertRefused(_ phone: inout Phone, _ accept: PQAccept, cell: PadLinkCell?, now: Date, _ what: String,
-                       file: StaticString = #filePath, line: UInt = #line) throws {
+    func assertRefused(_ phone: inout Phone, _ accept: PQAccept, cell: PadLinkCell?, established: Bool = false, now: Date,
+                       _ what: String, file: StaticString = #filePath, line: UInt = #line) throws {
         let before = try json(phone.session)
         XCTAssertFalse(try phone.session.receive(accept: accept, channelID: phone.channel, localID: phone.me,
-                                                 peerID: phone.peer, padCell: cell, now: now), what, file: file, line: line)
+                                                 peerID: phone.peer, padCell: cell, established: established, now: now),
+                       what, file: file, line: line)
         XCTAssertEqual(try json(phone.session), before, "session changed: \(what)", file: file, line: line)
         XCTAssertTrue(phone.session.hasPendingOffer, file: file, line: line)
     }
@@ -498,9 +500,46 @@ final class PadRatchetTests: XCTestCase {
             XCTAssertThrowsError(try PQOffer(decoding: try records(padded.encoded, edit)), "offer: \(what)")
             XCTAssertThrowsError(try PQAccept(decoding: try records(reply.encoded, edit)), "accept: \(what)")
         }
-        // Through the packet layer too: such an offer never reaches the session.
-        let keys = try XCTUnwrap(p.low.session.channelKeys(channelID: p.channel, epoch: 0))
-        XCTAssertNoThrow(try PacketBuilder(local: identity).sealFragmented(.pqOffer, plaintext: padded.encoded, keys: keys))
+    }
+
+    /// Sealed, fragmented, sent and put together again by the packet layer, a pad offer and its
+    /// accept arrive with their pad fields as they left, and complete the exchange. Half a pair
+    /// does not get as far as the session.
+    func testAPadExchangeThroughThePacketLayer() throws {
+        var p = try pair()
+        let now = Date()
+        func deliver(_ type: PacketType, _ plaintext: Data, from: Phone, to: Phone) throws -> InboundMessage {
+            var channel = try Channel.direct(local: to.identity, peer: from.identity.publicIdentity, name: "peer")
+            channel.apply(session: to.session)
+            let keys = try XCTUnwrap(from.session.channelKeys(channelID: from.channel, epoch: 0))
+            var processor = PacketProcessor(local: to.identity)
+            var last: Result<InboundPacket, Error> = .failure(InboundError.incomplete)
+            for part in try PacketBuilder(local: from.identity).sealFragmented(type, plaintext: plaintext, keys: keys) {
+                last = Result { try processor.process(part, now: now, channelLookup: { _ in channel },
+                                                      memberLookup: { _ in from.identity.publicIdentity }) }
+            }
+            return try last.get().message
+        }
+        var offer = try p.low.padOffer(now: now)
+        try offer.signRestart(by: p.low.identity, channelID: p.channel)
+        guard case .pqOffer(let received) = try deliver(.pqOffer, offer.encoded, from: p.low, to: p.high) else {
+            return XCTFail("not an offer")
+        }
+        XCTAssertEqual(received, offer)
+        XCTAssertTrue(received.hasValidRestartSignature(from: p.low.identity.publicIdentity, channelID: p.channel))
+        guard case .reply(let data) = try p.high.receive(received, now: now),
+              case .pqAccept(let reply) = try deliver(.pqAccept, data, from: p.high, to: p.low) else {
+            return XCTFail("not answered")
+        }
+        XCTAssertEqual(reply.padRef, offer.padRef)
+        XCTAssertEqual(reply.encoded, data)
+        XCTAssertTrue(try p.low.complete(reply, now: now))
+        XCTAssertEqual(p.low.session.currentKeys, p.high.session.currentKeys)
+        XCTAssertTrue(p.low.session.isPadSeeded)
+
+        var q = try pair()
+        let half = try records(try q.low.padOffer(now: now).encoded) { $0.removeAll { $0.tag == Tag.padTag.rawValue } }
+        XCTAssertThrowsError(try deliver(.pqOffer, half, from: q.low, to: q.high))
     }
 
     /// A session saved by a build without Padlink loads and is not pad-seeded; and a session
@@ -776,9 +815,10 @@ final class PadRatchetTests: XCTestCase {
         bad.padTag = offerTag(offer, key: cell.offerKey, channel: channel, initiator: lowID, responder: highID, ref: ref(0, 1))
         cases.append(("names one cell, tagged with another's key", bad, cell))
         // Our own half's cell under the same reference is another cell.
-        let own = try XCTUnwrap(p.high.book.reserveLinkCell(for: .random()))
+        var scratch = p.high.book
+        let own = try XCTUnwrap(scratch.reserveLinkCell(for: .random()))
         XCTAssertEqual(own.ref, named)
-        p.high.book = PadTests.decode(PadTests.encode(p.high.book))
+        XCTAssertNotEqual(own.offerKey, cell.offerKey)
         cases.append(("our own cell of the same name", offer, own))
         // Half a pair, on a message built in memory.
         bad = offer
@@ -803,7 +843,6 @@ final class PadRatchetTests: XCTestCase {
         for i in 0..<32 { noMask[i] = 0 }
         cases.append(("cell without a mask", offer, try XCTUnwrap(PadLinkCell(ref: named, bytes: noMask))))
 
-        p.high.book.spendReserved(offerID: p.high.book.reservation?.offerID ?? .random())
         for (what, forged, given) in cases {
             XCTAssertFalse(verifies(forged, given), what)
             for established in [false, true] {
@@ -1099,6 +1138,37 @@ final class PadRatchetTests: XCTestCase {
         XCTAssertTrue(try r.low.complete(try accept(try r.high.receive(next, now: t0.addingTimeInterval(60))),
                                          now: t0.addingTimeInterval(60)))
         XCTAssertEqual(r.low.session.currentKeys, r.high.session.currentKeys)
+    }
+
+    /// The same rule on the offering side. An offer without pad that was pending when the pad
+    /// became established is not completed from an epoch that is not pad-seeded: whoever can
+    /// break the key exchange knows that epoch's root and could answer it. (The app drops such
+    /// an offer; this is what holds if it has not yet.) A pad offer is completed regardless.
+    func testAnEstablishedPhoneCompletesItsPlainOfferOnlyFromAPadSeededEpoch() throws {
+        for base in [0, 2] {
+            var p = try pair()
+            for i in 0..<base { try rekey(&p.low, &p.high, now: t0.addingTimeInterval(Double(i) * 60)) }
+            let t1 = t0.addingTimeInterval(hour)
+            let offer = try p.low.session.offer(now: t1)
+            let reply = try accept(try p.high.receive(offer, now: t1))
+            try assertRefused(&p.low, reply, cell: nil, established: true, now: t1, "plain offer from base \(base)")
+            try assertRefused(&p.low, reply, cell: p.low.book.reserveLinkCell(for: offer.offerID), established: true,
+                              now: t1, "the same, with a cell")
+            XCTAssertEqual(p.low.session.epoch, UInt16(base))
+            // Not established, it is protocol 2 and completes.
+            XCTAssertTrue(try p.low.session.receive(accept: reply, channelID: p.channel, localID: p.low.me,
+                                                    peerID: p.high.me, now: t1))
+            XCTAssertEqual(p.low.session.currentKeys, p.high.session.currentKeys)
+        }
+        // Pad offers, and plain ones from a pad-seeded epoch, complete on an established phone.
+        var q = try pair()
+        q.low.established = true
+        q.high.established = true
+        try padMix(&q.low, &q.high, now: t0)
+        try rekey(&q.low, &q.high, now: t0.addingTimeInterval(60))
+        try rekey(&q.high, &q.low, now: t0.addingTimeInterval(120))
+        XCTAssertEqual(q.low.session.epoch, 3)
+        XCTAssertEqual(q.low.session.currentKeys, q.high.session.currentKeys)
     }
 
     /// The step-back strip (design review, it-soundness F3 a). The responder answered a pad
