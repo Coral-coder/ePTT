@@ -17,6 +17,8 @@ final class NotificationService: UNNotificationServiceExtension {
         self.contentHandler = contentHandler
         let content = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
         self.content = content
+        // What we write for the app (sounds, held messages, the replay copy) stays out of backups.
+        RelayInbox.keepOutOfBackups()
 
         // A call alert pushed straight from the other phone: decrypt it and use the four beeps.
         if let packet = APNsRequest.packet(fromPayload: request.content.userInfo) {

@@ -164,8 +164,9 @@ active quantum attacker who is present at bootstrap. ML-DSA is not used.
   Disturb from a live link are kept decoded until played, at most a day. Settings ›
   Privacy erases all of these at once.
 - **Backups.** The app's state file (session, epoch and group keys, contacts, relay
-  secret) is excluded from iCloud and computer backups. Keychain items are
-  this-device-only and never sync.
+  secret) is excluded from iCloud and computer backups. So is received audio: the
+  notification sounds, the replay copy and held messages above, with the lists of
+  what was heard. Keychain items are this-device-only and never sync.
 - **Bonjour.** Instance names are random per launch.
 
 ### 4.5 Group sender authentication

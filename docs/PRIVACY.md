@@ -77,7 +77,7 @@ is no directory.
   exist as plain audio on disk; it is deleted 10 minutes after it arrives. A message the
   talker allowed to be replayed is kept for one hour. A message held by Do Not Disturb is
   kept until it is played, at most a day. Settings › Privacy › **Erase received audio now**
-  deletes all of these at once.
+  deletes all of these at once. None of them is included in iCloud or computer backups.
 - **Screen.** The app covers its screen in the app switcher and while the screen is
   recorded or mirrored.
 - **Apple Watch.** With **Standalone watch** on (the default), the app copies your

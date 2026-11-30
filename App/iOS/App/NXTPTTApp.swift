@@ -36,6 +36,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // wake arrives. Our keys and state are readable after the first unlock; before it, the
         // engine sees they can't be read and stays dormant.)
         AppModel.shared.start()
+        // Received audio in the shared container stays out of backups: marked again at every
+        // launch, for installs from before it was. Off the main thread; nothing waits on it.
+        DispatchQueue.global(qos: .utility).async { RelayInbox.keepOutOfBackups() }
         application.registerForRemoteNotifications()
         UNUserNotificationCenter.current().delegate = self
         // Notification permission is asked for by RootView, once the person has a name.

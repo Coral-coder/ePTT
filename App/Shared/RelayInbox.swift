@@ -27,9 +27,46 @@ enum RelayInbox {
     /// iOS looks for notification sounds in the app group's Library/Sounds.
     static var soundsDirectory: URL? {
         guard let container else { return nil }
-        let dir = container.appendingPathComponent("Library/Sounds", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return ownFolder(container.appendingPathComponent("Library/Sounds", isDirectory: true))
+    }
+
+    // MARK: - Out of backups
+
+    /// Received messages stay on this device: nothing here goes into an iCloud or computer
+    /// backup. A notification sound, a message held from a live link and the replay copy are
+    /// audio anyone could play, and the ledgers beside them say who talked and when.
+    ///
+    /// On a folder the mark covers everything in it. On a file it lasts only as long as that
+    /// file: one written again (atomically, or after being removed) is a new file and needs it
+    /// again, as Store does for the state file.
+    private static func excludeFromBackup(_ url: URL) {
+        var url = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+    }
+
+    /// A folder of ours in the container, made if it isn't there and marked as it is made.
+    private static func ownFolder(_ dir: URL) -> URL {
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            excludeFromBackup(dir)
+        }
         return dir
+    }
+
+    /// Marks again whatever is already there: for installs from before the folders and files
+    /// were marked, and in case a mark was lost. Called when the app launches and each time the
+    /// notification extension runs.
+    static func keepOutOfBackups() {
+        guard let container else { return }
+        // The whole container, if iOS honours the mark on a folder it made itself. Nothing in it
+        // is worth restoring (the keys it goes with never leave this device); the folders and
+        // files that matter are marked one by one below and don't count on this.
+        excludeFromBackup(container)
+        for url in [soundsDirectory, heldDirectory, lastDataURL, lastInfoURL, ledgerURL].compactMap({ $0 }) {
+            excludeFromBackup(url)
+        }
     }
 
     // MARK: - Keys for the extension
@@ -136,6 +173,7 @@ enum RelayInbox {
     private static func write(_ entries: [Heard]) {
         guard let url = ledgerURL, let data = try? JSONEncoder().encode(entries) else { return }
         try? data.write(to: url, options: .atomic)
+        excludeFromBackup(url)
     }
 
     /// How long a decoded notification sound (plain audio on disk, which iOS needs to play it)
@@ -217,8 +255,7 @@ enum RelayInbox {
 
     private static var heldDirectory: URL? {
         guard let dir = container?.appendingPathComponent("held", isDirectory: true) else { return nil }
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        return ownFolder(dir)
     }
 
     static func hold(_ held: Held, audio: Data) {
@@ -285,8 +322,12 @@ enum RelayInbox {
         try? FileManager.default.removeItem(at: dataURL)
         if info.replayable, let audio {
             try? audio.write(to: dataURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            excludeFromBackup(dataURL)
         }
-        if let data = try? JSONEncoder().encode(info) { try? data.write(to: infoURL, options: .atomic) }
+        if let data = try? JSONEncoder().encode(info) {
+            try? data.write(to: infoURL, options: .atomic)
+            excludeFromBackup(infoURL)
+        }
     }
 
     /// Burns the replay copy now: its audio and its details.
@@ -619,6 +660,8 @@ enum RelayInbox {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
+        // The folder is marked already; this is plain audio, so the file is marked as well.
+        excludeFromBackup(url)
         return file
     }
 }

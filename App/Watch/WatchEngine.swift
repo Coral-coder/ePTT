@@ -39,7 +39,13 @@ final class WatchEngine {
     private var processor: PacketProcessor?
     private var apns: APNsClient?
     private var recording: Recording?
+    /// Relay records played here (their deletion is on its way, or iCloud wouldn't let us).
     private var seenRecords: Set<String> = []
+    /// Relay records looked at and left in place for the iPhone, by name, with when. Kept across
+    /// launches, so they aren't opened or announced again every time the app starts.
+    private var leftRecords: [String: Double] = WatchEngine.storedLeftRecords()
+    /// Newer keys arrived from the iPhone: what the old ones couldn't open gets one more look.
+    private var retryLeft = false
     private var fetching = false
 
     private struct Recording {
@@ -75,6 +81,7 @@ final class WatchEngine {
             guard newSync != sync else { return }
             WatchSyncKeychain.save(newSync)
             install(newSync)
+            retryLeft = !leftRecords.isEmpty
         }
     }
 
@@ -87,6 +94,9 @@ final class WatchEngine {
             processor = nil
             apns = nil
             recording = nil
+            seenRecords = []
+            setLeftRecords([:])
+            retryLeft = false
             keepalive?.cancel()
             keepalive = nil
             let old = transport
@@ -442,24 +452,58 @@ final class WatchEngine {
     // MARK: - Receiving
 
     /// Fetches relayed bursts addressed to this user and plays them, oldest first.
+    ///
+    /// Only a record that played here is deleted. The inbox also carries what only the iPhone
+    /// acts on (key exchanges, hellos, cards, talk group invites and requests, call alerts) and
+    /// messages these keys don't open: all of that stays in the relay, and the iPhone goes
+    /// through it the next time its app is opened.
     func fetchRelay() {
         queue.async { [self] in
             guard !fetching, let relay, let mailbox = sync?.relayMailbox else { return }
             fetching = true
             let tags = Relay.inboxTags(master: mailbox, peers: sync?.contacts.map(\.id) ?? [])
             Task { [weak self] in
-                let records = (try? await relay.fetch(tags: tags)) ?? []
+                let records = try? await relay.fetch(tags: tags)
                 self?.queue.async {
                     guard let self else { return }
                     self.fetching = false
+                    guard let records else { return }   // iCloud didn't answer: nothing learned
+                    // A record no longer in the relay needs no remembering, which also keeps
+                    // both lists no longer than the inbox itself.
+                    let waiting = Set(records.map(\.name))
+                    self.seenRecords.formIntersection(waiting)
+                    var left = self.leftRecords.filter { waiting.contains($0.key) }
+                    let retry = self.retryLeft
+                    self.retryLeft = false
                     for record in records where !self.seenRecords.contains(record.name) {
-                        self.seenRecords.insert(record.name)
-                        self.play(record.payload)
-                        Task { await relay.delete(recordName: record.name) }
+                        // Left before: not opened again on every poll, only when new keys came.
+                        if left[record.name] != nil, !retry { continue }
+                        if self.play(record.payload) {
+                            self.seenRecords.insert(record.name)
+                            left[record.name] = nil
+                            Task { await relay.delete(recordName: record.name) }
+                        } else if left[record.name] == nil {
+                            left[record.name] = Date().timeIntervalSince1970
+                        }
                     }
+                    self.setLeftRecords(left)
                 }
             }
         }
+    }
+
+    private static let leftKey = "leftRelayRecords"
+
+    /// Nothing older than a relay record can live: past that its name can't come back.
+    private static func storedLeftRecords(now: Date = Date()) -> [String: Double] {
+        let stored = (UserDefaults.standard.dictionary(forKey: leftKey) as? [String: Double]) ?? [:]
+        return stored.filter { now.timeIntervalSince1970 - $0.value < Relay.lifetime + 3600 }
+    }
+
+    private func setLeftRecords(_ records: [String: Double]) {
+        guard records != leftRecords else { return }
+        leftRecords = records
+        UserDefaults.standard.set(records, forKey: Self.leftKey)
     }
 
     /// A silent push said a relayed message is waiting. Without the iPhone around, show a
@@ -472,7 +516,11 @@ final class WatchEngine {
                 let records = (try? await relay.fetch(tags: tags)) ?? []
                 self?.queue.async {
                     guard let self else { done(); return }
-                    let fresh = records.filter { !self.seenRecords.contains($0.name) && !self.announced.contains($0.name) }
+                    // Not what was already looked at and left for the iPhone: that isn't new.
+                    let fresh = records.filter {
+                        !self.seenRecords.contains($0.name) && self.leftRecords[$0.name] == nil
+                            && !self.announced.contains($0.name)
+                    }
                     for record in fresh { self.announced.insert(record.name) }
                     guard !fresh.isEmpty else { done(); return }
                     let content = UNMutableNotificationContent()
@@ -488,8 +536,11 @@ final class WatchEngine {
 
     private var announced: Set<String> = []
 
-    private func play(_ payload: Data) {
-        guard var processor, let sync, let packets = (try? Relay.decode(payload))?.compactMap(sync.unshield) else { return }
+    /// Opens a relay record and plays the voice message in it. True if it played here, now or
+    /// earlier from another record: only then is the record ours to delete. False for anything
+    /// else (nothing in it opens, or it holds no voice message): that one is the iPhone's.
+    private func play(_ payload: Data) -> Bool {
+        guard var processor, let sync, let packets = (try? Relay.decode(payload))?.compactMap(sync.unshield) else { return false }
         var start: BurstStart?
         var talker = "NXTPTT"
         var frames: [UInt32: Data] = [:]
@@ -518,12 +569,13 @@ final class WatchEngine {
         }
         if let sender, let burst { processor.forgetBurst(sender: sender, burst: burst) }
         self.processor = processor
-        // A relay record can be re-posted under a new name: each message plays once.
-        if let sender, let burst, !Self.firstPlay(sender: sender, burst: burst) { return }
-        guard let start, !frames.isEmpty,
+        guard let start, let sender, let burst, !frames.isEmpty,
               let decoder = VoiceCodecFactory.makeDecoder(codec: start.codec, sampleRate: start.sampleRate,
                                                           frameMilliseconds: start.frameMilliseconds),
-              let output = PlaybackConverter(from: decoder.pcmFormat) else { return }
+              let output = PlaybackConverter(from: decoder.pcmFormat) else { return false }
+        // A relay record can be re-posted under a new name: each message plays once. (Asked only
+        // now that it can play, so a message we couldn't play isn't counted as played.)
+        guard Self.firstPlay(sender: sender, burst: burst) else { return true }
         status(.playing(talker))
         var pcm = Data()
         for index in (frames.keys.min() ?? 0)...(frames.keys.max() ?? 0) {
@@ -534,6 +586,7 @@ final class WatchEngine {
         DispatchQueue.main.async { playback?(pcm) }
         let seconds = Double(frames.count * Int(start.frameMilliseconds)) / 1000
         queue.asyncAfter(deadline: .now() + seconds + 0.3) { [weak self] in self?.status(.idle) }
+        return true
     }
 
     /// Messages played from the relay in the last day, by sender and message ID (PROTOCOL.md
