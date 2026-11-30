@@ -143,6 +143,12 @@ public struct PQAccept: Equatable {
     }
 }
 
+public enum SessionError: Error, Equatable {
+    /// The session is at the last epoch a 16-bit counter can number. It can't be rekeyed again
+    /// (epochs never wrap); only a restart from epoch 0 starts a new chain.
+    case epochExhausted
+}
+
 /// One side of a pairwise session. Contains secrets: persist it only where channel keys live.
 public struct PairSession: Codable, Equatable {
     /// How long a replaced epoch's keys stay usable (relayed messages can take this long).
@@ -164,6 +170,10 @@ public struct PairSession: Codable, Equatable {
     struct SentAccept: Codable, Equatable {
         let offerID: MessageID
         let plaintext: Data
+        /// When we made this accept (our clock). An unconfirmed responder steps back only for an
+        /// offer made after this moment. Nil in state written before this was recorded: such an
+        /// accept gets no ordering check, as before.
+        var answeredAt: Date?
     }
 
     /// The newest epoch we hold keys for.
@@ -182,6 +192,12 @@ public struct PairSession: Codable, Equatable {
     /// shows it completed (by sending under the new one), so nothing is sent that the other
     /// side can't open yet.
     public private(set) var sendEpoch: UInt16
+    /// The newest epoch a packet from the peer has authenticated under (`peerHeard`). Its keys
+    /// are kept for as long as it stays the newest: if the two sides ever disagree about the
+    /// current epoch, the side that is ahead can still open what the other sends, which is the
+    /// only way to notice the split and repair it. Nil until the peer is heard, and in state
+    /// written before this was recorded.
+    public private(set) var heardEpoch: UInt16?
 
     /// Epoch 0 from the static X25519 keys: enough to run the first real exchange, nothing more.
     public static func bootstrap(local: LocalIdentity, peer: PublicIdentity, channelID: ChannelID,
@@ -191,7 +207,7 @@ public struct PairSession: Codable, Equatable {
         let root = Primitives.hkdf(ikm: shared, salt: Primitives.v2("root0"), info: lo.bytes + hi.bytes)
         return PairSession(epoch: 0, root: root, epochStarted: now,
                            epochs: [EpochKeys.derive(root: root, epoch: 0, channelID: channelID)],
-                           pending: nil, lastAccept: nil, unconfirmedBase: nil, sendEpoch: 0)
+                           pending: nil, lastAccept: nil, unconfirmedBase: nil, sendEpoch: 0, heardEpoch: nil)
     }
 
     /// True once a post-quantum exchange has completed (epoch ≥ 1). Voice and text need this.
@@ -228,18 +244,38 @@ public struct PairSession: Codable, Equatable {
         }
     }
 
+    /// Call when a packet from the peer authenticated under epoch `e`: records the newest epoch
+    /// they were heard under. It only ever rises, and an epoch we hold no keys for is ignored
+    /// (nothing can have authenticated under it).
+    public mutating func peerHeard(epoch e: UInt16) {
+        guard keys(forEpoch: e) != nil else { return }
+        if let heard = heardEpoch, heard >= e { return }
+        heardEpoch = e
+    }
+
+    /// The peer was last heard under an epoch older than the one we seal with: they may not be
+    /// able to open what we send. (False until they have been heard at all.)
+    public var peerIsBehind: Bool {
+        guard let heard = heardEpoch else { return false }
+        return heard < sendEpoch
+    }
+
     /// Deletes expired epochs and abandoned offers.
     /// Epoch 0 is never deleted: it is derived from the two static keys, so deleting it buys no
     /// forward secrecy, and it is the only epoch under which a peer who lost its state (or reset
     /// the link) can reach us with a restart offer.
+    /// The epoch the peer was last heard under is not deleted either, neither by age nor by the
+    /// cap: while they still send under it, it is the one thing that lets us hear them. It goes
+    /// the usual way once they are heard under a newer epoch.
     public mutating func expire(now: Date = Date()) {
-        let inUse = sendEpoch
+        let inUse = sendEpoch, heard = heardEpoch
+        func mustKeep(_ e: UInt16) -> Bool { e == 0 || e == inUse || e == heard }
         epochs.removeAll { k in
-            guard let retired = k.retired, k.epoch != inUse, k.epoch != 0 else { return false }
+            guard let retired = k.retired, !mustKeep(k.epoch) else { return false }
             return now.timeIntervalSince(retired) > PairSession.retention
         }
         while epochs.count > PairSession.maxRetained + 1,
-              let i = epochs.firstIndex(where: { $0.epoch != 0 && $0.epoch != inUse }) {
+              let i = epochs.firstIndex(where: { !mustKeep($0.epoch) }) {
             epochs.remove(at: i)
         }
         if let p = pending, now.timeIntervalSince(p.created) > PairSession.offerLifetime { pending = nil }
@@ -248,7 +284,9 @@ public struct PairSession: Codable, Equatable {
     // MARK: Rekey
 
     /// Starts a rekey (or returns the pending one, to retransmit).
+    /// Throws `SessionError.epochExhausted` at the last epoch: there is no epoch to move to.
     public mutating func offer(now: Date = Date()) throws -> PQOffer {
+        guard epoch < UInt16.max else { throw SessionError.epochExhausted }
         if let p = pending, p.baseEpoch == epoch {
             return PQOffer(offerID: p.offerID, baseEpoch: p.baseEpoch, timestamp: currentTimestamp(now),
                            kemPublicKey: p.kemPublicKey, dhPublicKey: try Self.dhPublic(p.dhSeed))
@@ -263,9 +301,11 @@ public struct PairSession: Codable, Equatable {
     }
 
     public enum OfferResult: Equatable {
-        /// Send this accept back (plaintext of a PQ_ACCEPT). The session advanced.
+        /// Send this accept back (plaintext of a PQ_ACCEPT). The session advanced, unless this
+        /// was a repeat of the offer already answered.
         case reply(Data)
-        /// Nothing to do (stale, duplicate we can't serve, or we win the tie-break).
+        /// Nothing to do (stale, older than the offer we already answered, or we win the
+        /// tie-break).
         case ignore
     }
 
@@ -273,8 +313,22 @@ public struct PairSession: Codable, Equatable {
     /// once, ours stands and theirs is ignored.
     public mutating func receive(offer: PQOffer, channelID: ChannelID, localID: IdentityID, peerID: IdentityID,
                                  now: Date = Date()) throws -> OfferResult {
-        if let sent = lastAccept, sent.offerID == offer.offerID { return .reply(sent.plaintext) }
+        if let sent = lastAccept, sent.offerID == offer.offerID {
+            // The same offer again: the same answer (no second encapsulation, no state change),
+            // stamped now. A receiver drops messages older than two minutes, and the timestamp
+            // is not in the transcript, so only a freshly stamped copy can still complete.
+            return .reply(Self.restamped(sent.plaintext, now: now))
+        }
         if offer.baseEpoch &+ 1 == epoch, sendEpoch < epoch, let base = unconfirmedBase {
+            // A different offer from the base we already answered from, and they have not
+            // confirmed our answer. Step back only for an offer made AFTER that answer: a late
+            // copy of an offer they have since abandoned (a relay record, a delayed push) must
+            // not undo an exchange they may have completed. Offers carry their sender's clock,
+            // so a genuinely newer one can be held off for as long as the clocks disagree; it is
+            // re-sent with a fresh timestamp and gets through then.
+            if let answered = lastAccept?.answeredAt, offer.timestamp <= currentTimestamp(answered) {
+                return .ignore
+            }
             // They never completed our last accept: undo that epoch and answer this offer instead.
             let undone = epoch
             epochs.removeAll { $0.epoch == undone }
@@ -282,6 +336,8 @@ public struct PairSession: Codable, Equatable {
             root = base
             epoch = offer.baseEpoch
             unconfirmedBase = nil
+            // The undone epoch's number will be used again with other keys.
+            if let heard = heardEpoch, heard > epoch { heardEpoch = nil }
         }
         guard offer.baseEpoch == epoch, epoch < UInt16.max else { return .ignore }
         if let p = pending, p.baseEpoch == epoch, localID < peerID { return .ignore }
@@ -296,8 +352,16 @@ public struct PairSession: Codable, Equatable {
                 channelID: channelID, confirmed: false, now: now)
         unconfirmedBase = base
         pending = nil
-        lastAccept = SentAccept(offerID: offer.offerID, plaintext: accept.encoded)
+        lastAccept = SentAccept(offerID: offer.offerID, plaintext: accept.encoded, answeredAt: now)
         return .reply(accept.encoded)
+    }
+
+    /// A stored accept with the timestamp replaced: same offer ID, base epoch, KEM ciphertext
+    /// and X25519 key, so it completes to the same root.
+    private static func restamped(_ plaintext: Data, now: Date) -> Data {
+        guard var accept = try? PQAccept(decoding: plaintext) else { return plaintext }
+        accept.timestamp = currentTimestamp(now)
+        return accept.encoded
     }
 
     /// Completes our own offer. Returns false if it doesn't match (stale or a duplicate).
@@ -305,10 +369,14 @@ public struct PairSession: Codable, Equatable {
     public mutating func receive(accept: PQAccept, channelID: ChannelID, localID: IdentityID, peerID: IdentityID,
                                  now: Date = Date()) throws -> Bool {
         guard let p = pending, p.offerID == accept.offerID, p.baseEpoch == accept.baseEpoch,
-              accept.baseEpoch == epoch else { return false }
-        let kemSecret = try PQKEM.decapsulate(seed: p.kemSeed, ciphertext: accept.kemCiphertext)
+              accept.baseEpoch == epoch, epoch < UInt16.max else { return false }
+        // X25519 first: it throws on a low-order point, and then the ML-KEM private key must
+        // not have touched the ciphertext that came with it. Otherwise one key could be made
+        // to decapsulate any number of chosen ciphertexts, each paired with such a point (the
+        // pending offer survives a refused accept).
         let dh = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: p.dhSeed)
         let dhShared = try Primitives.x25519(privateKey: dh, publicKey: accept.dhPublicKey)
+        let kemSecret = try PQKEM.decapsulate(seed: p.kemSeed, ciphertext: accept.kemCiphertext)
         let offer = PQOffer(offerID: p.offerID, baseEpoch: p.baseEpoch, timestamp: 0, kemPublicKey: p.kemPublicKey,
                             dhPublicKey: dh.publicKey.rawRepresentation)
         let transcript = Self.transcript(offer: offer, accept: accept, a: localID, b: peerID)
@@ -319,6 +387,7 @@ public struct PairSession: Codable, Equatable {
         return true
     }
 
+    /// Callers have checked `epoch < UInt16.max`: epochs never wrap.
     private mutating func advance(to newRoot: Data, channelID: ChannelID, confirmed: Bool, now: Date) {
         let next = epoch + 1
         for i in epochs.indices where epochs[i].retired == nil { epochs[i].retired = now }
@@ -353,6 +422,6 @@ public struct PairSession: Codable, Equatable {
     static func testing(root: Data, epoch: UInt16, channelID: ChannelID, now: Date = Date()) -> PairSession {
         PairSession(epoch: epoch, root: root, epochStarted: now,
                     epochs: [EpochKeys.derive(root: root, epoch: epoch, channelID: channelID)],
-                    pending: nil, lastAccept: nil, unconfirmedBase: nil, sendEpoch: epoch)
+                    pending: nil, lastAccept: nil, unconfirmedBase: nil, sendEpoch: epoch, heardEpoch: nil)
     }
 }

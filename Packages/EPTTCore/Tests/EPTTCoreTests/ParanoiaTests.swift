@@ -190,8 +190,20 @@ final class ParanoiaTests: XCTestCase {
         let epoch0 = p.a.session!.currentKeys
         let t = SealTarget(identity: bob.publicIdentity, oneTimeKey: nil, prekey: try bobPrekeys.current(signedBy: bob),
                            epoch: epoch0)!
-        let burst = try OutgoingBurst(identity: alice, channelID: p.a.id, timestamp: currentTimestamp(), targets: [t],
-                                      codec: .opus, sampleRate: 48_000, frameMilliseconds: 20)
+        // The library refuses to make such a burst at all…
+        XCTAssertThrowsError(try OutgoingBurst(identity: alice, channelID: p.a.id, timestamp: currentTimestamp(),
+                                               targets: [t], codec: .opus, sampleRate: 48_000, frameMilliseconds: 20)) {
+            XCTAssertEqual($0 as? SealingError, .classicalPairEpoch)
+        }
+        // …so the one a broken or hostile sender would make is built through the unchecked path.
+        let burstID = MessageID.random(), timestamp = currentTimestamp()
+        let keying = try BurstKeying.makeEnvelopesUncheckedForTesting(
+            burstKey: .random(count: 32), ephemeral: Curve25519.KeyAgreement.PrivateKey(), channelID: p.a.id,
+            burstID: burstID, targets: [t])
+        let burst = (burstID: burstID,
+                     start: try BurstStart.signed(by: alice, channelID: p.a.id, burstID: burstID, timestamp: timestamp,
+                                                  ephemeralPublicKey: keying.ephemeralPublicKey,
+                                                  envelopes: keying.envelopes))
         let start = try PacketBuilder(local: alice).seal(.burstStart, plaintext: burst.start.encoded, keys: p.a.keys,
                                                          messageID: burst.burstID)
         var processor = PacketProcessor(local: bob, agreement: bob.keyAgreement(prekeys: { bobPrekeys }))

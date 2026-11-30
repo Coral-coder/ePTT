@@ -185,6 +185,17 @@ public struct SealTarget: Equatable {
     var aad: Data { recipient.bytes + Data.be(prekeyID) + Data.be(pairEpoch) }
 }
 
+/// Refusals when sealing: the library itself never puts content under classical keys, whatever
+/// the caller passes (receivers refuse the same envelopes, but by then the wrapped key would
+/// already be on the wire for anyone recording it).
+public enum SealingError: Error, Equatable {
+    /// The target names pair epoch 0, whose secret comes from the static X25519 keys alone.
+    case classicalPairEpoch
+    /// The target is the recipient's static key (key id 0): no forward secrecy. Voice and text
+    /// never use it; only a group invite may, before the invitee has published a prekey.
+    case staticKey
+}
+
 /// Finds the pair secret for (sender, pair epoch) when opening an envelope.
 public typealias PairSecretLookup = (_ sender: SenderID, _ pairEpoch: UInt16) -> Data?
 
@@ -200,8 +211,24 @@ public enum BurstKeying {
                           channelID: channelID, burstID: burstID, targets: targets)
     }
 
+    /// The same with a given ephemeral key (test vectors). Throws before any key is wrapped if
+    /// a target is not post-quantum (pair epoch 0) or is a static key (key id 0), the two
+    /// things `open` refuses.
     static func makeEnvelopes(burstKey: Data, ephemeral: Curve25519.KeyAgreement.PrivateKey, channelID: ChannelID,
                               burstID: MessageID, targets: [SealTarget]) throws -> (ephemeralPublicKey: Data, envelopes: [Data]) {
+        for target in targets {
+            guard target.pairEpoch >= 1 else { throw SealingError.classicalPairEpoch }
+            guard target.prekeyID != 0 else { throw SealingError.staticKey }
+        }
+        return try makeEnvelopesUncheckedForTesting(burstKey: burstKey, ephemeral: ephemeral, channelID: channelID,
+                                                    burstID: burstID, targets: targets)
+    }
+
+    /// The wrapping itself, with no check on the targets. Besides `makeEnvelopes` above, only
+    /// tests call this: they build classical envelopes on purpose, to show receivers refuse them.
+    static func makeEnvelopesUncheckedForTesting(burstKey: Data, ephemeral: Curve25519.KeyAgreement.PrivateKey,
+                                                 channelID: ChannelID, burstID: MessageID,
+                                                 targets: [SealTarget]) throws -> (ephemeralPublicKey: Data, envelopes: [Data]) {
         let envelopes = try targets.map { target -> Data in
             let dh = try Primitives.x25519(privateKey: ephemeral, publicKey: target.publicKey)
             let aad = target.aad
@@ -256,9 +283,20 @@ public enum BurstKeying {
 
 enum InviteSealing {
     /// Group invites carry the group key: sealed to the invitee's prekey (static key only before
-    /// they have published one) and the pair's current epoch secret.
+    /// they have published one) and the pair's current epoch secret. Throws for pair epoch 0:
+    /// a group key never travels under a classical pair secret. (Key id 0 is allowed here: with
+    /// a post-quantum pair secret mixed in, the static key only costs forward secrecy against
+    /// someone who later takes the invitee's device, and there is nothing else to seal to yet.)
     static func seal(_ inner: Data, ephemeral: Curve25519.KeyAgreement.PrivateKey, messageID: MessageID,
                      target: SealTarget) throws -> Data {
+        guard target.pairEpoch >= 1 else { throw SealingError.classicalPairEpoch }
+        return try sealUncheckedForTesting(inner, ephemeral: ephemeral, messageID: messageID, target: target)
+    }
+
+    /// The sealing itself, with no check on the target. Besides `seal` above, only tests call
+    /// this: they build a classical invite on purpose, to show the receiver refuses it.
+    static func sealUncheckedForTesting(_ inner: Data, ephemeral: Curve25519.KeyAgreement.PrivateKey,
+                                        messageID: MessageID, target: SealTarget) throws -> Data {
         let dh = try Primitives.x25519(privateKey: ephemeral, publicKey: target.publicKey)
         let key = Primitives.hkdf(ikm: dh + target.pairSecret, salt: messageID.bytes,
                                   info: Primitives.v2("invite") + target.aad)
