@@ -66,8 +66,41 @@ public struct OrbitHandshake {
         return out
     }
 
+    // MARK: - What the pad exchange needs (PADLINK.md §5), and no more
+
+    /// Whether our identity ID sorts below the peer's (as unsigned bytes): the low phone. Nil
+    /// until the handshake is complete.
+    public var localIsLow: Bool? {
+        guard isComplete, let peer else { return nil }
+        return ownID < peer.id
+    }
+
+    /// The low phone's contact card exactly as exchanged in this handshake: our own encoded card,
+    /// or the peer's bytes as we received them (the zero padding of the last frame cut off, which
+    /// is what the signature was checked over). Both phones hold the same bytes, or the ACKs
+    /// would not have named both cards. Nil until the handshake is complete.
+    public var cardLow: Data? { localIsLow.flatMap { $0 ? offer : peer?.encoded } }
+
+    /// The high phone's card, as `cardLow`.
+    public var cardHigh: Data? { localIsLow.flatMap { $0 ? peer?.encoded : offer } }
+
+    /// A frame of somebody's contact card that is not our own card mirrored back.
+    ///
+    /// For rule 8 of PADLINK.md §5.2: once the pad phase has read a pad frame from the peer, the
+    /// peer has completed this handshake and shows no card any more, so a card frame then means
+    /// it started over: discard the pad exchange and start the handshake again. Before the
+    /// peer's first pad frame a card frame means nothing: the peer completes later than we do
+    /// (it still needs our ACK) and loops its card until then.
+    public func isCardFrame(_ frame: OrbitCode.Frame) -> Bool {
+        guard frame.kind == 0, !frame.isPad else { return false }
+        return frame.session != session || !Self.split(kind: 0, session: session, message: offer).contains(frame)
+    }
+
     /// Feeds one decoded code.
     public mutating func receive(_ frame: OrbitCode.Frame) -> Event? {
+        // Pad frames belong to the pad exchange (PADLINK.md §5.1), in every state: they must
+        // never be collected as chunks of a card.
+        if frame.isPad { return nil }
         // Our own reflection: the other phone's screen can mirror ours back. Recognised by content,
         // so two phones that happen to pick the same session byte still pair.
         guard !isComplete, frame.session != session || !frames.contains(frame) else { return nil }
