@@ -223,17 +223,28 @@ public struct BurstEnd: Equatable {
 /// CALL_ALERT (0x05): the Nextel "call alert" page. Any typed text is sealed separately to the
 /// recipient's one-time prekey and the pair's post-quantum epoch secret, like a burst key, so it
 /// gets per-message forward secrecy (PROTOCOL.md §6.1).
+///
+/// A text sealed with the pair's one-time pad (PADLINK.md §8) travels the same way, inside the
+/// same envelope, in place of the protocol-2 text: the pad is a layer inside protocol 2, never
+/// instead of it. A call alert carries one kind of text or none, never both.
 public struct CallAlert: Equatable {
     public var name: String
     public var timestamp: UInt64
     public var text: String?
+    /// A pad-sealed text: the 83 bytes `pad_ref ‖ ct ‖ tag` that `PadBook.sealText` makes, set
+    /// by the sender before encoding or by decoding. Opaque here: this type removes and adds
+    /// the protocol-2 layers only, so the code that shares it (the notification extension, the
+    /// Apple Watch) needs no pad. Only `PadBook.openText` says whether it is genuine. Sealed
+    /// bytes, safe to keep; `timestamp` is the value its tag covers.
+    public var padText: Data?
     /// The local key the text was sealed to, once opened (a one-time key is deleted after use).
     public var openedWith: UInt32?
 
-    public init(name: String, timestamp: UInt64, text: String? = nil) {
+    public init(name: String, timestamp: UInt64, text: String? = nil, padText: Data? = nil) {
         self.name = name
         self.timestamp = timestamp
         self.text = text
+        self.padText = padText
     }
 
     /// Plaintext without text (a bare page).
@@ -244,35 +255,83 @@ public struct CallAlert: Equatable {
         return b.encoded
     }
 
-    /// Plaintext with `text` sealed for `target`. `messageID` must be the packet's message ID.
+    /// Plaintext with `text`, or else `padText`, sealed for `target`. `messageID` must be the
+    /// packet's message ID (for a pad text: the one it was sealed with, as `timestamp` must be).
+    ///
+    /// A pad text is sealed under its own key, HKDF(text key, v2("alert-pad")), and carried as
+    /// `pad_sealed` (0x5A) where a protocol-2 text has `sealed_text`. Throws `PadError.twoTexts`
+    /// if both are set (the caller chose the pad for this message: there is no second kind of
+    /// text to fall back to, and none to add), and `PadError.malformedPadText` unless the pad
+    /// text is exactly 83 bytes.
     public func encoded(sealingTextFor target: SealTarget, channelID: ChannelID, messageID: MessageID) throws -> Data {
         var b = TLVBuilder()
         b.add(.name, name)
         b.add(.timestamp, integer: timestamp)
-        if let text, !text.isEmpty {
-            let textKey = Data.random(count: 32)
-            let keying = try BurstKeying.makeEnvelopes(burstKey: textKey, channelID: channelID, burstID: messageID,
-                                                       targets: [target])
-            let plain = Data(text.utf8Prefix(maxBytes: 256).utf8)
-            let sealed = try Primitives.aeadSeal(key: Self.textKey(textKey), nonce: Data(count: 12), plaintext: plain,
-                                                 aad: messageID.bytes)
-            b.add(.ephemeralKey, keying.ephemeralPublicKey)
-            for envelope in keying.envelopes { b.add(.envelope, envelope) }
-            b.add(.sealedText, sealed)
+        let hasText = !(text ?? "").isEmpty
+        if let padText {
+            guard !hasText else { throw PadError.twoTexts }
+            guard padText.count == PadGeometry.padTextLength else { throw PadError.malformedPadText }
+            try addSealed(padText, as: .padSealed, under: Self.padTextKey, for: target, channelID: channelID,
+                          messageID: messageID, to: &b)
+        } else if let text, hasText {
+            try addSealed(Data(text.utf8Prefix(maxBytes: 256).utf8), as: .sealedText, under: Self.textKey, for: target,
+                          channelID: channelID, messageID: messageID, to: &b)
         }
         return b.encoded
+    }
+
+    /// A fresh text key wrapped for `target` (the envelope), and `plain` sealed under a key
+    /// derived from it: the same three fields whichever kind of text it is.
+    private func addSealed(_ plain: Data, as tag: Tag, under derive: (Data) -> Data, for target: SealTarget,
+                           channelID: ChannelID, messageID: MessageID, to b: inout TLVBuilder) throws {
+        let textKey = Data.random(count: 32)
+        let keying = try BurstKeying.makeEnvelopes(burstKey: textKey, channelID: channelID, burstID: messageID,
+                                                   targets: [target])
+        let sealed = try Primitives.aeadSeal(key: derive(textKey), nonce: Data(count: 12), plaintext: plain,
+                                             aad: messageID.bytes)
+        b.add(.ephemeralKey, keying.ephemeralPublicKey)
+        for envelope in keying.envelopes { b.add(.envelope, envelope) }
+        b.add(tag, sealed)
     }
 
     static func textKey(_ key: Data) -> Data {
         Primitives.hkdf(ikm: key, salt: Data(), info: Primitives.v2("alert-text"))
     }
 
-    /// Decodes and, if there is sealed text, opens it.
+    /// The key `pad_sealed` is sealed under. Its own label, so the same wrapped text key can
+    /// never open a `sealed_text` as a pad text or the other way round.
+    static func padTextKey(_ key: Data) -> Data {
+        Primitives.hkdf(ikm: key, salt: Data(), info: Primitives.v2("alert-pad"))
+    }
+
+    /// pad_sealed = AES-256-GCM(pad_text): 83 bytes and the 16-byte tag.
+    static let padSealedLength = PadGeometry.padTextLength + 16
+
+    /// Decodes and, if there is sealed text, opens it. For a pad text that means removing the
+    /// protocol-2 layers only: `padText` is the 83 sealed bytes, not yet checked against any pad.
+    /// A packet that carries both kinds of text, more than one pad text, or a pad text of any
+    /// other size is refused whole.
     public init(decoding data: Data, channelID: ChannelID, messageID: MessageID, recipient: SenderID,
                 sender: PublicIdentity, agreement: LocalKeyAgreement, pairSecret: PairSecretLookup) throws {
         let f = try TLVFields(data)
         name = f.string(.name) ?? ""
         timestamp = try f.requireUInt(.timestamp)
+        let padSealed = f.all(.padSealed)
+        if let sealed = padSealed.first {
+            guard padSealed.count == 1, f.first(.sealedText) == nil else {
+                throw DecodingError.invalid("call alert with two texts")
+            }
+            guard sealed.count == Self.padSealedLength else { throw DecodingError.invalid("pad text length") }
+            let opened = try BurstKeying.open(envelopes: f.all(.envelope), ephemeralPublicKey: try f.require(.ephemeralKey),
+                                              channelID: channelID, burstID: messageID, recipient: recipient,
+                                              sender: sender, agreement: agreement, pairSecret: pairSecret)
+            let plain = try Primitives.aeadOpen(key: Self.padTextKey(opened.burstKey), nonce: Data(count: 12),
+                                                ciphertextAndTag: sealed, aad: messageID.bytes)
+            guard plain.count == PadGeometry.padTextLength else { throw DecodingError.invalid("pad text length") }
+            padText = plain
+            openedWith = opened.keyID
+            return
+        }
         guard let sealed = f.first(.sealedText) else { return }
         let opened = try BurstKeying.open(envelopes: f.all(.envelope), ephemeralPublicKey: try f.require(.ephemeralKey),
                                           channelID: channelID, burstID: messageID, recipient: recipient,

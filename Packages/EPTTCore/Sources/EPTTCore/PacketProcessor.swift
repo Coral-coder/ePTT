@@ -284,6 +284,9 @@ public struct PacketProcessor {
             let alert = try CallAlert(decoding: plaintext, channelID: channel.id, messageID: header.messageID,
                                       recipient: local.senderID, sender: sender, agreement: agreement,
                                       pairSecret: pairSecret)
+            // A pad belongs to one pair of phones: pad fields on a talk group are refused
+            // (PADLINK.md §8), before the one-time key they were sealed to is counted as used.
+            guard alert.padText == nil || channel.kind == .direct else { throw InboundError.wrongChannelKind }
             opened = alert.openedWith
             return .callAlert(alert)
         case .wake: return .wake(try Wake(decoding: plaintext))

@@ -1,6 +1,6 @@
 import Foundation
 
-/// TLV tags from PROTOCOL.md §1.
+/// TLV tags from PROTOCOL.md §1, and Padlink's three (0x58 to 0x5A) from PADLINK.md §10.
 public enum Tag: UInt8, CaseIterable {
     case name = 0x01
     case timestamp = 0x02
@@ -37,6 +37,12 @@ public enum Tag: UInt8, CaseIterable {
     case sealedText = 0x55
     case fragment = 0x56
     case heldOneTimeKeys = 0x57
+    /// Padlink: which link cell of the sender's half a PQ_OFFER / PQ_ACCEPT uses (3 bytes).
+    case padRef = 0x58
+    /// Padlink: the one-time Poly1305 tag of a PQ_OFFER / PQ_ACCEPT (16 bytes).
+    case padTag = 0x59
+    /// Padlink: a CALL_ALERT's pad-sealed text, inside the protocol-2 text envelope (83 + 16 bytes).
+    case padSealed = 0x5A
     case cardVersion = 0x40
     case signPublicKey = 0x41
     case kxPublicKey = 0x42
