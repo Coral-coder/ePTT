@@ -233,6 +233,13 @@ public struct PadCounts: Codable, Equatable {
     public var freshLinkCells: Int
     /// Text cells this phone can still take: how many pad texts it can send.
     public var freshTextCells: Int
+
+    public init(blocks: Int = 0, sendUsableBlocks: Int = 0, freshLinkCells: Int = 0, freshTextCells: Int = 0) {
+        self.blocks = blocks
+        self.sendUsableBlocks = sendUsableBlocks
+        self.freshLinkCells = freshLinkCells
+        self.freshTextCells = freshTextCells
+    }
 }
 
 /// One contact's one-time pad on this phone (PADLINK.md §3, §6.2).
@@ -291,6 +298,11 @@ public struct PadBook: Codable, Equatable, CustomStringConvertible, CustomDebugS
             spent |= 1 << UInt8(slot & 3)
         }
     }
+
+    /// The layout of the pad file this code reads and writes. A file that says anything else is
+    /// refused whole (it is from a build that knows more than this one), never guessed at.
+    static let fileVersion = 1
+    private var version = PadBook.fileVersion
 
     /// Ascending by index.
     private var blocks: [Block] = []
@@ -607,14 +619,17 @@ public struct PadBook: Codable, Equatable, CustomStringConvertible, CustomDebugS
     // MARK: Storage
 
     private enum CodingKeys: String, CodingKey {
-        case localIsLow, marker, blocks, reservation, linkTaken, peerLinkAccepted, highestStored
+        case version, localIsLow, marker, blocks, reservation, linkTaken, peerLinkAccepted, highestStored
     }
 
-    /// A pad file is trusted no further than its shape can be checked: blocks of the right
-    /// size, in order, none above the recorded high-water index. Anything else throws, and a
-    /// pad that cannot be read is unavailable for that run: never treated as empty (§6.1).
+    /// A pad file is trusted no further than its shape can be checked: the version this code
+    /// writes, blocks of the right size, in order, none above the recorded high-water index.
+    /// Anything else throws, and a pad that cannot be read is unavailable for that run: never
+    /// treated as empty, never overwritten (§6.1).
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decode(Int.self, forKey: .version)
+        guard version == PadBook.fileVersion else { throw DecodingError.invalid("pad file version") }
         localIsLow = try c.decode(Bool.self, forKey: .localIsLow)
         marker = try c.decode(Data.self, forKey: .marker)
         blocks = try c.decode([Block].self, forKey: .blocks)

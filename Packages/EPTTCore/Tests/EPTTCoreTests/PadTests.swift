@@ -460,6 +460,7 @@ final class PadTests: XCTestCase {
         var one = Books(blocks: [0, 1], &rng)
         XCTAssertEqual(one.low.counts, PadCounts(blocks: 2, sendUsableBlocks: 2, freshLinkCells: 2, freshTextCells: 2))
         XCTAssertFalse(one.low.canEstablish)
+        XCTAssertEqual(PadBook(localIsLow: true, marker: Data()).counts, PadCounts(), "an empty pad counts nothing")
         _ = try one.low.sealText("a", channelID: p.channel, senderID: p.low, messageID: .random(), timestamp: 1)
         XCTAssertEqual(one.low.counts.freshTextCells, 1)
         XCTAssertEqual(one.high.counts.freshTextCells, 2, "the other half is untouched")
@@ -647,6 +648,8 @@ final class PadTests: XCTestCase {
             ("a reserved text cell", damaged { var r = $0["reservation"] as! [String: Any]; r["ref"] = ["block": 1, "cell": 0]; $0["reservation"] = r
                                                 $0["linkTaken"] = ["block": 1, "cell": 0] }),
             ("no blocks at all", damaged { $0["blocks"] = nil }),
+            ("a file version from the future", damaged { $0["version"] = 2 }),
+            ("no file version", damaged { $0["version"] = nil }),
             ("no side", damaged { $0["localIsLow"] = nil }),
         ]
         XCTAssertNoThrow(try JSONDecoder().decode(PadBook.self, from: damaged { _ in }))
