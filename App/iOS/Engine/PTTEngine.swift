@@ -331,7 +331,7 @@ final class PTTEngine {
     /// post-quantum link, and this device can't be trusted to make one.
     private lazy var kemWorks: Bool = PQKEM.selfTest()
     static let selfTestFailed = "Encryption self-test failed on this device. NXTPTT can't set up secure links. "
-        + "Update iOS or reinstall."
+        + "Update iOS, then open NXTPTT again."
 
     func start() {
         // Launched before the phone's first unlock: our keys and saved state can't be read yet.
