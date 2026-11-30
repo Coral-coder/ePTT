@@ -592,15 +592,27 @@ final class PadTests: XCTestCase {
         printed += "\(cell) \(String(reflecting: cell)) \(String(describing: Optional(cell))) \([cell]) "
         dump(books.low, to: &printed)
         dump(cell, to: &printed)
+        dump([cell], to: &printed)
+        XCTAssertTrue(printed.contains("link cells: 1"))
+        XCTAssertTrue(printed.contains("PadLinkCell(0.0)"))
+
+        // Pad bytes could show as hex, or as numbers (one per line in a dump, or in a list).
+        let numbers = printed.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        func showsAsNumbers(_ window: [UInt8]) -> Bool {
+            let wanted = window.map { Int($0) }
+            guard numbers.count >= wanted.count else { return false }
+            return (0 ... numbers.count - wanted.count).contains { Array(numbers[$0 ..< $0 + wanted.count]) == wanted }
+        }
+        XCTAssertTrue(showsAsNumbers([0, 0]), "the detector sees numbers: the reference 0.0 is printed")
         for index in [UInt16(0), 1] {
             let block = [UInt8](books.truth[index]!)
             for start in stride(from: 0, to: 384, by: 4) {
-                let window = Data(block[start ..< start + 4])
-                XCTAssertFalse(printed.contains(window.hex), "pad bytes in print")
-                XCTAssertFalse(printed.contains(window.map { String($0) }.joined(separator: ", ")), "pad bytes in print")
+                let window = Array(block[start ..< start + 4])
+                XCTAssertFalse(printed.lowercased().contains(Data(window).hex), "pad bytes in print, as hex")
+                XCTAssertFalse(showsAsNumbers(window), "pad bytes in print, as numbers")
             }
         }
-        XCTAssertTrue(printed.contains("link cells: 1"))
+        XCTAssertFalse(printed.contains(Data(books.cell(Self.ref(0, 0), ownerIsLow: true)[0..<32]).base64EncodedString()))
     }
 
     func testBookSurvivesItsFileAndRefusesADamagedOne() throws {
@@ -829,6 +841,8 @@ final class PadTests: XCTestCase {
             ("an overlong encoding", Self.plain([0xC0, 0x80])),
             ("a surrogate", Self.plain([0xED, 0xA0, 0x80])),
             ("a character cut short", Self.plain([0x41, 0xE2, 0x82])),
+            ("a code point above U+10FFFF", Self.plain([0xF4, 0x90, 0x80, 0x80])),
+            ("a 63-byte text ending mid-character", Self.plain([UInt8](repeating: 0x41, count: 62) + [0xC3])),
         ]
         for (what, plain) in malformed {
             var books = Books(blocks: [1], &rng)
@@ -846,10 +860,13 @@ final class PadTests: XCTestCase {
             XCTAssertEqual(books.low.openText(good, channelID: p.channel, senderID: p.high, messageID: id, timestamp: 8),
                            .opened("fine"))
         }
-        // The longest and the shortest proper texts do open.
-        var books = Books(blocks: [1], &rng)
-        for (cell, text) in [(UInt8(0), [UInt8](repeating: 0x7A, count: 63)), (1, [0x7A])] {
-            let ref = Self.ref(1, cell), id = MessageID.random()
+        // The longest and the shortest proper texts do open; so does one that contains the
+        // replacement character itself, and one with a zero byte in it (the length says where
+        // the text ends, not a terminator).
+        var books = Books(blocks: [1, 3], &rng)
+        for (block, cell, text) in [(UInt16(1), UInt8(0), [UInt8](repeating: 0x7A, count: 63)), (1, 1, [0x7A]),
+                                    (3, 0, [0x41, 0xEF, 0xBF, 0xBD, 0x42]), (3, 1, [0x41, 0x00, 0x42])] {
+            let ref = Self.ref(block, cell), id = MessageID.random()
             let sealed = Self.craft(ref: ref, cell: books.cell(ref, ownerIsLow: false), plain: Self.plain(text), p: p,
                                     senderIsLow: false, messageID: id, timestamp: 8)
             XCTAssertEqual(books.low.openText(sealed, channelID: p.channel, senderID: p.high, messageID: id, timestamp: 8),

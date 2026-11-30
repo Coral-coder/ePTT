@@ -567,10 +567,24 @@ public struct PadBook: Codable, Equatable, CustomStringConvertible, CustomDebugS
         var plain = zip(ciphertext, cell[PadGeometry.keyLength...]).map { $0 ^ $1 }
         defer { PadBook.wipe(&plain) }
         let length = Int(plain[0])
-        guard (1 ... PadGeometry.maxTextBytes).contains(length),
-              !plain[(1 + length)...].contains(where: { $0 != 0 }),
-              let text = String(bytes: plain[1 ... length], encoding: .utf8) else { return .failed }
+        // Every byte after the text must be zero. All of them are looked at, the same way
+        // whatever the length says: `padding` is all ones for the positions after the text.
+        var stray: UInt8 = 0
+        for i in 1 ..< plain.count {
+            let padding = UInt8(truncatingIfNeeded: (length - i) >> (Int.bitWidth - 1))
+            stray |= plain[i] & padding
+        }
+        guard (1 ... PadGeometry.maxTextBytes).contains(length), stray == 0,
+              let text = PadBook.strictUTF8(plain[1 ..< 1 + length]) else { return .failed }
         return .opened(text)
+    }
+
+    /// The text of `bytes` if they are well-formed UTF-8, else nil. Decoding repairs whatever is
+    /// malformed (with U+FFFD), so the bytes are well-formed exactly when they come back
+    /// unchanged. This rests on the standard library alone: the same answer on every platform.
+    private static func strictUTF8(_ bytes: ArraySlice<UInt8>) -> String? {
+        let text = String(decoding: bytes, as: UTF8.self)
+        return text.utf8.elementsEqual(bytes) ? text : nil
     }
 
     private static func wipe(_ bytes: inout [UInt8]) {
