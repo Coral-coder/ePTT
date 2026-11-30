@@ -155,11 +155,23 @@ struct PersistedState: Codable {
     /// People we blocked: nothing from them is accepted on any path, they're out of the groups
     /// we share, and they can't be added back (by link or by someone's invite) until unblocked.
     var blocked: [BlockedPerson] = []
+    /// Contacts who reset our secure link from their side: how often, and when last. Shown on
+    /// their page, and the last date limits how soon another reset of theirs is accepted.
+    var linkResets: [LinkResets] = []
 }
 
 struct PeerQuiet: Codable, Equatable {
     var id: IdentityID
     var breaksThrough: Bool
+}
+
+/// A contact started our session over from their side (they lost their state, or tapped Reset
+/// secure link). A reset somebody didn't expect is worth noticing: it is also what a thief of
+/// their identity keys would have to do.
+struct LinkResets: Codable, Equatable {
+    var id: IdentityID
+    var count: Int
+    var last: Date
 }
 
 /// Someone blocked (Settings › Blocked people). The name is what they called themselves when
@@ -212,6 +224,23 @@ enum Store {
             // Readable after first unlock so a push can wake a locked phone and still load contacts.
             try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             excludeFromBackup(url)
+        }
+    }
+
+    /// Like `save`, but the file is written when this returns, and it says whether that worked.
+    /// For the one case where something is sent that the other side will rely on: the answer to
+    /// a key exchange must be on disk first, or a relaunch forgets keys the other phone now uses.
+    /// It waits its turn behind the writes already queued, so an older state can't land on top.
+    static func saveNow(_ state: PersistedState) -> Bool {
+        guard !readFailed, let data = try? JSONEncoder().encode(state) else { return false }
+        return writer.sync { () -> Bool in
+            do {
+                try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            } catch {
+                return false
+            }
+            excludeFromBackup(url)
+            return true
         }
     }
 
@@ -308,6 +337,7 @@ extension PersistedState {
         peerQuiet = (try? c.decodeIfPresent([PeerQuiet].self, forKey: .peerQuiet)) ?? []
         leftGroups = (try? c.decodeIfPresent([ChannelID].self, forKey: .leftGroups)) ?? []
         blocked = (try? c.decodeIfPresent(Lossy<BlockedPerson>.self, forKey: .blocked))?.items ?? []
+        linkResets = (try? c.decodeIfPresent(Lossy<LinkResets>.self, forKey: .linkResets))?.items ?? []
     }
 }
 

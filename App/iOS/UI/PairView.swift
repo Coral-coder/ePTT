@@ -241,6 +241,9 @@ struct ContactDetailView: View {
                 }
                 LabeledContent("Cipher", value: "AES-256-GCM · HKDF-SHA-384")
                 LabeledContent("Their one-time keys held", value: "\(contact.availableOneTimeKeys)")
+                if let reset = model.linkResetNote(for: contact) {
+                    Text(reset).font(NX.body(13)).foregroundStyle(NX.textDim)
+                }
             } header: {
                 SectionCaption(text: "Encryption")
             } footer: {

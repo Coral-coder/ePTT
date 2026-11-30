@@ -252,6 +252,15 @@ final class AppModel: ObservableObject {
         snapshot.channels.first { $0.kind == .direct && $0.members == [contact.id] }
     }
 
+    /// "Link reset by them · 12 Mar, 14:02 (3 times)" once a contact has started our secure link
+    /// over from their side; nil if they never have. Shown on their page, so a reset nobody
+    /// expected gets noticed.
+    func linkResetNote(for contact: Contact) -> String? {
+        guard let resets = snapshot.linkResets[contact.id], resets.count > 0 else { return nil }
+        let when = resets.last.formatted(.dateTime.day().month(.abbreviated).hour().minute())
+        return "Link reset by them · \(when)" + (resets.count > 1 ? " (\(resets.count) times)" : "")
+    }
+
     // MARK: - Actions
 
     /// Handles any `nxtptt://` link (or an old `eptt://` one): a contact card or a shared push key.
