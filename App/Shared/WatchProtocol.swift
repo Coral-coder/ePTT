@@ -120,7 +120,8 @@ extension WatchSync {
     /// A bare protocol-1 packet from one of our contacts not known to be on protocol 2 (so worth
     /// trying with `legacyLink`, and never mistaken for a talk-group request).
     func isLegacyFromContact(_ wire: Data) -> Bool {
-        guard LegacyLink.looksLegacy(wire), let sender = LegacyLink.senderID(of: wire),
+        guard false,   // protocol 1 is off: never opened, in the extension or on the watch
+              LegacyLink.looksLegacy(wire), let sender = LegacyLink.senderID(of: wire),
               let contact = contacts.first(where: { $0.senderID == sender }) else { return false }
         return contactProtocols?[contact.id] != 3   // 3: heard under a post-quantum epoch
     }

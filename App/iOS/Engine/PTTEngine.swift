@@ -277,10 +277,9 @@ final class PTTEngine {
         processor = PacketProcessor(local: identity, agreement: identity.keyAgreement(prekeys: { box.store },
                                                                                       oneTimeKeys: { box.oneTime }))
         builder = PacketBuilder(local: identity)
-        let me = identity
-        legacy = try? LegacyLink(signingSeed: identity.signingSeed, keyAgreementSeed: identity.keyAgreementSeed) { id, publicKey in
-            id == 0 ? try me.sharedSecret(withPublicKey: publicKey) : try box.store.agreement(id: id, with: publicKey)
-        }
+        // Protocol 1 (classical only) is off: nothing is sent or accepted in it. Content waits for
+        // the post-quantum link ("Securing the link"); builds from before protocol 2 must update.
+        legacy = nil
         floor = FloorControl(localSender: identity.senderID)
         transport = UDPTransport(queue: queue)
         nearby = NearbyTransport(queue: queue)
@@ -3466,8 +3465,9 @@ final class PTTEngine {
     private enum PeerProtocol { case classical, current }
 
     private func peerProtocol(_ sender: SenderID) -> PeerProtocol {
-        guard let contact = self.contact(sender) else { return .classical }
-        return (state.contactProtocols[contact.id] ?? 0) >= 2 ? .current : .classical
+        // Everyone is on protocol 2: a contact without a post-quantum session yet gets nothing
+        // with content in it, never a classical copy.
+        .current
     }
 
     /// Protocol 1 from them is refused once they've been heard under a post-quantum epoch
@@ -3868,7 +3868,7 @@ final class PTTEngine {
         adjustHousekeepingRate()
         var snapshot = EngineSnapshot()
         snapshot.contacts = state.contacts
-        snapshot.legacyContacts = Set(state.contactProtocols.filter { $0.value == 1 }.keys)
+        snapshot.legacyContacts = []   // protocol 1 is off; nobody is treated as an older build
         snapshot.linkLog = linkLog
         snapshot.channels = state.channels
         snapshot.settings = state.settings
