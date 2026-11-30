@@ -285,6 +285,10 @@ final class RatchetTests: XCTestCase {
         XCTAssertEqual(second.baseEpoch, first.baseEpoch)
         XCTAssertEqual(second.kemCiphertext, first.kemCiphertext)
         XCTAssertEqual(second.dhPublicKey, first.dhPublicKey)
+        // Byte for byte the first accept with only the timestamp replaced.
+        var expected = first
+        expected.timestamp = currentTimestamp(later)
+        XCTAssertEqual(try answer(&e, again, now: later), .reply(expected.encoded))
         XCTAssertEqual(e.b, answered, "bob did not move again")
         XCTAssertEqual(e.b.epoch, 1)
 
@@ -422,6 +426,7 @@ final class RatchetTests: XCTestCase {
             if json.removeValue(forKey: "heardEpoch") != nil { newKeys.insert("heardEpoch") }
             if var last = json["lastAccept"] as? [String: Any] {
                 if last.removeValue(forKey: "answeredAt") != nil { newKeys.insert("answeredAt") }
+                if last.removeValue(forKey: "offerTimestamp") != nil { newKeys.insert("offerTimestamp") }
                 json["lastAccept"] = last
             }
         }
@@ -434,14 +439,131 @@ final class RatchetTests: XCTestCase {
         XCTAssertTrue(oldAlice.hasPendingOffer)
 
         var oldBob = try rewritten(e.b, stripped)
-        XCTAssertEqual(newKeys, ["heardEpoch", "answeredAt"])
+        XCTAssertEqual(newKeys, ["heardEpoch", "answeredAt", "offerTimestamp"])
         XCTAssertTrue(oldBob.hasAnswered(x2.offerID))
-        // No recorded answer time, no ordering: the older offer is answered, as it used to be.
+        // Nothing recorded about the answer, no ordering: the older offer is answered, as it
+        // used to be.
         guard case .reply = try oldBob.receive(offer: x1, channelID: e.channel, localID: bob.id, peerID: alice.id,
                                                now: t2.addingTimeInterval(5)) else { return XCTFail("ignored") }
         XCTAssertTrue(oldBob.hasAnswered(x1.offerID))
-        // The same state with the time recorded ignores it.
+        // Either of the two records alone is enough to ignore it, and so are both.
+        for key in ["answeredAt", "offerTimestamp"] {
+            var half = try rewritten(e.b) { json in
+                var last = try XCTUnwrap(json["lastAccept"] as? [String: Any])
+                XCTAssertNotNil(last.removeValue(forKey: key))
+                json["lastAccept"] = last
+            }
+            XCTAssertEqual(try half.receive(offer: x1, channelID: e.channel, localID: bob.id, peerID: alice.id,
+                                            now: t2.addingTimeInterval(5)), .ignore, "without \(key)")
+        }
         XCTAssertEqual(try answer(&e, x1, now: t2.addingTimeInterval(5)), .ignore)
+    }
+
+    /// The two phones' clocks disagree (up to two minutes passes the freshness check). The order
+    /// of two offers from the same phone is still told correctly, because both were stamped by
+    /// that phone's clock.
+    func testStepBackOrderHoldsWhenTheClocksDisagree() throws {
+        var e = try ends()
+        try rekey(&e, now: t0)                                            // both at epoch 1
+        // Alice's clock runs 90 s ahead of bob's. Times below are alice's unless they say bob.
+        let skew: TimeInterval = 90
+        let t1 = t0.addingTimeInterval(3600)
+        var x1 = try e.a.offer(now: t1)                                   // never answered
+        let t2 = t1.addingTimeInterval(PairSession.offerLifetime + 60)
+        x1.timestamp = currentTimestamp(t2.addingTimeInterval(-8))       // its last re-send, 8 s before it expired
+        e.a.expire(now: t2)
+        let x2 = try e.a.offer(now: t2)
+        XCTAssertNotEqual(x2.offerID, x1.offerID)
+        let bobAnswers = t2.addingTimeInterval(1 - skew)                  // a second later, on bob's clock
+        let acceptX2 = try accept(try answer(&e, x2, now: bobAnswers))
+        XCTAssertTrue(try complete(&e.a, acceptX2, channel: e.channel, now: t2.addingTimeInterval(2)))
+        let bobAfterX2 = e.b
+
+        // The abandoned offer's last copy arrives late. By bob's clock it was stamped after his
+        // answer; by alice's own, before the offer he answered. It is ignored.
+        XCTAssertGreaterThan(x1.timestamp, currentTimestamp(bobAnswers))
+        XCTAssertLessThan(x1.timestamp, x2.timestamp)
+        XCTAssertEqual(try answer(&e, x1, now: bobAnswers.addingTimeInterval(3)), .ignore)
+        XCTAssertEqual(e.b, bobAfterX2, "nothing undone")
+        XCTAssertEqual(e.a.currentKeys, e.b.currentKeys)
+        // Stamped exactly like the answered offer is not newer either.
+        var twin = x1
+        twin.timestamp = x2.timestamp
+        XCTAssertEqual(try answer(&e, twin, now: bobAnswers.addingTimeInterval(3)), .ignore)
+        XCTAssertEqual(e.b, bobAfterX2)
+
+        // The other way round: bob's clock is the one ahead, and an alice who never got the
+        // accept makes a new offer a day later. Held off by nothing: bob steps back for it.
+        var f = try ends()
+        try rekey(&f, now: t0)
+        let y1 = try f.a.offer(now: t1)
+        _ = try answer(&f, y1, now: t1.addingTimeInterval(skew))          // bob's clock; accept lost
+        f.a.expire(now: t2)
+        let y2 = try f.a.offer(now: t2)
+        let acceptY2 = try accept(try answer(&f, y2, now: t2.addingTimeInterval(skew)))
+        XCTAssertTrue(try complete(&f.a, acceptY2, channel: f.channel, now: t2))
+        XCTAssertEqual(f.a.epoch, 2)
+        XCTAssertEqual(f.a.currentKeys, f.b.currentKeys)
+
+        // An alice who starts over within the skew (state lost seconds after bob answered) is
+        // held off only until her clock passes bob's answer: her re-sends carry the time.
+        var g = try ends()
+        try rekey(&g, now: t0)
+        let lostBefore = g.a
+        let z1 = try g.a.offer(now: t1)
+        _ = try answer(&g, z1, now: t1.addingTimeInterval(skew))          // bob's clock, 90 s ahead
+        var again = lostBefore                                            // alice without her pending offer
+        let z2 = try again.offer(now: t1.addingTimeInterval(10))
+        XCTAssertNotEqual(z2.offerID, z1.offerID)
+        XCTAssertEqual(try answer(&g, z2, now: t1.addingTimeInterval(10 + skew)), .ignore)
+        let resent = try again.offer(now: t1.addingTimeInterval(skew + 1))
+        XCTAssertEqual(resent.offerID, z2.offerID)
+        let acceptZ2 = try accept(try answer(&g, resent, now: t1.addingTimeInterval(2 * skew + 1)))
+        XCTAssertTrue(try complete(&again, acceptZ2, channel: g.channel, now: t1.addingTimeInterval(skew + 2)))
+        XCTAssertEqual(again.currentKeys, g.b.currentKeys)
+    }
+
+    /// An offer that can't be answered (a public key that is not one) changes nothing, even when
+    /// answering it would first have meant stepping back: the accept already sent still stands.
+    func testOfferThatCannotBeAnsweredChangesNothing() throws {
+        var e = try ends()
+        try rekey(&e, now: t0)
+        let t1 = t0.addingTimeInterval(3600)
+        let x1 = try e.a.offer(now: t1)
+        let acceptX1 = try accept(try answer(&e, x1, now: t1))           // bob at epoch 2, unconfirmed
+        XCTAssertEqual(e.b.epoch, 2)
+        let before = e.b
+
+        // A newer offer from the same base, so bob would step back for it, with keys that fail.
+        let later = t1.addingTimeInterval(600)
+        var lost = e.a
+        lost.expire(now: t1.addingTimeInterval(PairSession.offerLifetime + 60))
+        var x2 = try lost.offer(now: later)
+        XCTAssertNotEqual(x2.offerID, x1.offerID)
+        let genuine = x2
+        x2.kemPublicKey = Data(repeating: 0xFF, count: PQKEM.publicKeyLength)
+        XCTAssertThrowsError(try answer(&e, x2, now: later))
+        XCTAssertEqual(e.b, before, "not stepped back")
+        x2 = genuine
+        x2.dhPublicKey = Data(count: 32)                                  // a low-order point
+        XCTAssertThrowsError(try answer(&e, x2, now: later))
+        XCTAssertEqual(e.b, before)
+        XCTAssertEqual(e.b.epoch, 2)
+        XCTAssertNotNil(e.b.keys(forEpoch: 2))
+
+        // The first accept is still the right answer to the first offer.
+        let again = try accept(try answer(&e, x1, now: later))
+        XCTAssertEqual(again.kemCiphertext, acceptX1.kemCiphertext)
+        XCTAssertTrue(try complete(&e.a, again, channel: e.channel, now: later))
+        XCTAssertEqual(e.a.currentKeys, e.b.currentKeys)
+
+        // The same at the first exchange, with no step back involved.
+        var f = try ends()
+        var bad = try f.a.offer(now: t0)
+        bad.kemPublicKey = Data(repeating: 0xFF, count: PQKEM.publicKeyLength)
+        let fresh = f.b
+        XCTAssertThrowsError(try answer(&f, bad, now: t0))
+        XCTAssertEqual(f.b, fresh)
     }
 
     // MARK: The last epoch
@@ -588,6 +710,26 @@ final class RatchetTests: XCTestCase {
         e.b.expire(now: t0.addingTimeInterval(PairSession.retention * 3))
         XCTAssertNotNil(e.b.keys(forEpoch: 1))
         XCTAssertNotNil(e.b.keys(forEpoch: 2))
+
+        // Stepping back for a newer offer keeps what was heard under the base…
+        var lost = e.a
+        let later = t0.addingTimeInterval(PairSession.offerLifetime + 120)
+        lost.expire(now: later)
+        let newer = try lost.offer(now: later)
+        XCTAssertNotEqual(newer.offerID, offer.offerID)
+        var kept = e.b
+        guard case .reply = try kept.receive(offer: newer, channelID: e.channel, localID: bob.id, peerID: alice.id,
+                                             now: later) else { return XCTFail("ignored") }
+        XCTAssertEqual(kept.heardEpoch, 1)
+        // …but not a mark on the epoch that was undone: its number now names other keys.
+        var marked = e.b
+        marked.peerHeard(epoch: 2)
+        XCTAssertEqual(marked.heardEpoch, 2)
+        guard case .reply = try marked.receive(offer: newer, channelID: e.channel, localID: bob.id, peerID: alice.id,
+                                               now: later) else { return XCTFail("ignored") }
+        XCTAssertEqual(marked.epoch, 2)
+        XCTAssertNil(marked.heardEpoch)
+        XCTAssertFalse(marked.peerIsBehind)
     }
 
     // MARK: Many rekeys

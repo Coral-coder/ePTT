@@ -171,9 +171,14 @@ public struct PairSession: Codable, Equatable {
         let offerID: MessageID
         let plaintext: Data
         /// When we made this accept (our clock). An unconfirmed responder steps back only for an
-        /// offer made after this moment. Nil in state written before this was recorded: such an
-        /// accept gets no ordering check, as before.
+        /// offer stamped after this moment. Nil in state written before this was recorded: such
+        /// an accept gets no ordering check, as before.
         var answeredAt: Date?
+        /// The timestamp the answered offer carried (their clock). A later offer of theirs is
+        /// compared with this too: their clock against their own clock, so the order of two of
+        /// their offers is told apart whatever the two phones' clocks disagree by. Nil in state
+        /// written before this was recorded.
+        var offerTimestamp: UInt64?
     }
 
     /// The newest epoch we hold keys for.
@@ -309,8 +314,10 @@ public struct PairSession: Codable, Equatable {
         case ignore
     }
 
-    /// Answers a peer's offer. `localWins`: our identity sorts lower, so when both sides offer at
-    /// once, ours stands and theirs is ignored.
+    /// Answers a peer's offer. When both sides offer at once, the offer of the identity that
+    /// sorts lower stands and the other is ignored. The session changes only when this returns
+    /// a new answer: not on `.ignore`, not on a repeat of the offer already answered, and not
+    /// when it throws.
     public mutating func receive(offer: PQOffer, channelID: ChannelID, localID: IdentityID, peerID: IdentityID,
                                  now: Date = Date()) throws -> OfferResult {
         if let sent = lastAccept, sent.offerID == offer.offerID {
@@ -319,15 +326,33 @@ public struct PairSession: Codable, Equatable {
             // is not in the transcript, so only a freshly stamped copy can still complete.
             return .reply(Self.restamped(sent.plaintext, now: now))
         }
+        // Everything else happens on a copy that replaces the session only once there is an
+        // answer to send. Stepping back and then failing (a malformed key in the offer) must not
+        // leave a session that has dropped an epoch but would still hand out the accept for it.
+        var next = self
+        let result = try next.answer(offer, channelID: channelID, localID: localID, peerID: peerID, now: now)
+        if case .reply = result { self = next }
+        return result
+    }
+
+    private mutating func answer(_ offer: PQOffer, channelID: ChannelID, localID: IdentityID, peerID: IdentityID,
+                                 now: Date) throws -> OfferResult {
         if offer.baseEpoch &+ 1 == epoch, sendEpoch < epoch, let base = unconfirmedBase {
             // A different offer from the base we already answered from, and they have not
-            // confirmed our answer. Step back only for an offer made AFTER that answer: a late
-            // copy of an offer they have since abandoned (a relay record, a delayed push) must
-            // not undo an exchange they may have completed. Offers carry their sender's clock,
-            // so a genuinely newer one can be held off for as long as the clocks disagree; it is
-            // re-sent with a fresh timestamp and gets through then.
-            if let answered = lastAccept?.answeredAt, offer.timestamp <= currentTimestamp(answered) {
-                return .ignore
+            // confirmed our answer. Step back only for an offer made AFTER the one we answered:
+            // a late copy of an offer they have since abandoned (a relay record, a delayed push)
+            // must not undo an exchange they may have completed. Two tests, either one enough to
+            // ignore it. First against the answered offer's own timestamp: every transmission of
+            // an offer is stamped when it is sent, and an offer is abandoned before the next one
+            // is made, so by their own clock an abandoned offer is never stamped later than its
+            // successor, however far the two phones' clocks are apart. Then against the moment we
+            // answered (our clock), which also covers state that has no offer timestamp.
+            // A genuinely newer offer is held off only while their clock still reads no later than
+            // one of those two marks (it runs behind ours, or was set back); offers are re-sent
+            // with a fresh timestamp, so it gets through once their clock has passed both.
+            if let sent = lastAccept {
+                if let answeredOffer = sent.offerTimestamp, offer.timestamp <= answeredOffer { return .ignore }
+                if let answered = sent.answeredAt, offer.timestamp <= currentTimestamp(answered) { return .ignore }
             }
             // They never completed our last accept: undo that epoch and answer this offer instead.
             let undone = epoch
@@ -352,7 +377,8 @@ public struct PairSession: Codable, Equatable {
                 channelID: channelID, confirmed: false, now: now)
         unconfirmedBase = base
         pending = nil
-        lastAccept = SentAccept(offerID: offer.offerID, plaintext: accept.encoded, answeredAt: now)
+        lastAccept = SentAccept(offerID: offer.offerID, plaintext: accept.encoded, answeredAt: now,
+                                offerTimestamp: offer.timestamp)
         return .reply(accept.encoded)
     }
 
