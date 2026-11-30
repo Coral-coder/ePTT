@@ -177,13 +177,7 @@ struct ContactRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(contact.name).font(NX.label(16, .bold)).foregroundStyle(NX.text)
-                    if model.snapshot.legacyContacts.contains(contact.id) {
-                        Text("OLDER APP")
-                            .font(NX.label(10, .bold))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .overlay(Capsule().stroke(.orange.opacity(0.7), lineWidth: 1))
-                    } else if !contact.isVerified {
+                    if !contact.isVerified {
                         Text("UNVERIFIED")
                             .font(NX.label(10, .bold))
                             .foregroundStyle(.orange)
@@ -240,25 +234,17 @@ struct ContactDetailView: View {
             .nxRows()
             Section {
                 let session = model.directChannel(for: contact)?.session
-                let older = model.snapshot.legacyContacts.contains(contact.id)
-                LabeledContent("Link", value: (session?.sendEpoch ?? 0) >= 1 ? "Post-quantum"
-                               : older ? "Older app · classical" : "Classical · upgrading…")
-                if older {
-                    LabeledContent("Protocol", value: "1 · X25519 · ChaCha20-Poly1305")
-                } else if let session, session.isQuantumSafe {
+                LabeledContent("Link", value: (session?.sendEpoch ?? 0) >= 1 ? "Post-quantum" : "Securing the link…")
+                if let session, session.isQuantumSafe {
                     LabeledContent("Key exchange", value: "ML-KEM-1024 + X25519")
                     LabeledContent("Session key", value: "#\(session.epoch) · \(session.epochStarted.formatted(.relative(presentation: .named)))")
                 }
-                if !older {
-                    LabeledContent("Cipher", value: "AES-256-GCM · HKDF-SHA-384")
-                    LabeledContent("Their one-time keys held", value: "\(contact.availableOneTimeKeys)")
-                }
+                LabeledContent("Cipher", value: "AES-256-GCM · HKDF-SHA-384")
+                LabeledContent("Their one-time keys held", value: "\(contact.availableOneTimeKeys)")
             } header: {
                 SectionCaption(text: "Encryption")
             } footer: {
-                Text(model.snapshot.legacyContacts.contains(contact.id)
-                     ? "\(contact.name) is on an older NXTPTT. You can talk, but with the older encryption: end-to-end and forward-secret, not post-quantum, and without hidden packet headers. It upgrades on its own, for good, once they update."
-                     : "Until the post-quantum link with \(contact.name) is up, messages use the older encryption (end-to-end and forward-secret, not post-quantum). Once it's up, it's post-quantum for good: session keys renew daily and every message gets its own key, deleted after use.")
+                Text("Nothing you say or type goes to \(contact.name) until the post-quantum link is up; it sets itself up the next time you're both online. From then on session keys renew daily and every message gets its own key, deleted after use.")
                     .font(NX.body(13))
             }
             .nxRows()

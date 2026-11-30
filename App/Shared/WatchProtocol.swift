@@ -1,6 +1,5 @@
 import Foundation
 import EPTTCore
-import EPTTCompat
 
 /// Keys and framing shared by the iPhone app and the watch app over WatchConnectivity.
 enum WatchProtocol {
@@ -70,8 +69,6 @@ struct WatchSync: Codable, Equatable {
     var pushKey: PushKey?
     /// One-time prekeys (protocol 2). Optional so older snapshots still decode.
     var oneTimeKeys: OneTimeKeyStore?
-    /// The protocol each contact was last heard on (1: an older build; 2 is final).
-    var contactProtocols: [IdentityID: UInt8]?
     /// People blocked on the phone: nothing from them is opened here either.
     var blocked: [IdentityID]?
     /// Whether a talk-group code of ours is live: only then can an unopenable packet be a
@@ -108,48 +105,22 @@ extension WatchSync {
         PacketShield.unshield(wire, candidates: shieldCandidates)?.inner
     }
 
-    /// Protocol 1, for contacts on an older build (PROTOCOL.md §10.1).
-    func legacyLink() -> LegacyLink? {
-        guard let local = localIdentity else { return nil }
-        let prekeys = self.prekeys
-        return try? LegacyLink(signingSeed: signingSeed, keyAgreementSeed: keyAgreementSeed) { id, publicKey in
-            id == 0 ? try local.sharedSecret(withPublicKey: publicKey) : try prekeys.agreement(id: id, with: publicKey)
-        }
-    }
-
-    /// A bare protocol-1 packet from one of our contacts not known to be on protocol 2 (so worth
-    /// trying with `legacyLink`, and never mistaken for a talk-group request).
-    func isLegacyFromContact(_ wire: Data) -> Bool {
-        guard false,   // protocol 1 is off: never opened, in the extension or on the watch
-              LegacyLink.looksLegacy(wire), let sender = LegacyLink.senderID(of: wire),
-              let contact = contacts.first(where: { $0.senderID == sender }) else { return false }
-        return contactProtocols?[contact.id] != 3   // 3: heard under a post-quantum epoch
-    }
-
     /// Blocked on the phone (Settings › Blocked people): whatever they send is dropped.
     func isBlocked(_ sender: SenderID) -> Bool {
         blocked?.contains { $0.senderID == sender } ?? false
     }
 
-    /// Opens a relayed or pushed packet in either protocol. Nil if it isn't for us, or is from
-    /// someone blocked.
-    func open(_ wire: Data, processor: inout PacketProcessor, legacy: inout LegacyLink?,
+    /// Opens a relayed or pushed packet. Nil if it isn't shielded for one of our channels,
+    /// doesn't authenticate, or is from someone blocked.
+    func open(_ wire: Data, processor: inout PacketProcessor,
               maxAge: TimeInterval = Relay.lifetime) -> InboundPacket? {
         let channels = self.channels, contacts = self.contacts
-        let inbound: InboundPacket?
-        if let inner = unshield(wire) {
-            inbound = try? processor.process(inner, maxAge: maxAge,
-                                             channelLookup: { id in channels.first { $0.id == id } },
-                                             memberLookup: { id in contacts.first { $0.senderID == id }?.identity },
-                                             pairSecret: pairSecrets)
-        } else {
-            guard isLegacyFromContact(wire), var link = legacy else { return nil }
-            inbound = try? link.open(wire, maxAge: maxAge,
-                                     channelLookup: { id in channels.first { $0.id == id } },
-                                     identityLookup: { id in contacts.first { $0.id == id }?.identity })
-            legacy = link
-        }
-        guard let inbound, !isBlocked(inbound.header.senderID) else { return nil }
+        guard let inner = unshield(wire),
+              let inbound = try? processor.process(inner, maxAge: maxAge,
+                                                   channelLookup: { id in channels.first { $0.id == id } },
+                                                   memberLookup: { id in contacts.first { $0.senderID == id }?.identity },
+                                                   pairSecret: pairSecrets),
+              !isBlocked(inbound.header.senderID) else { return nil }
         return inbound
     }
 }

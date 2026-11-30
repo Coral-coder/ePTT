@@ -228,8 +228,7 @@ final class AppModel: ObservableObject {
     func isQuantumSafe(_ channel: Channel) -> Bool {
         guard !channel.members.isEmpty else { return false }
         return channel.members.allSatisfy { member in
-            !snapshot.legacyContacts.contains(member)
-                && (snapshot.channels.first { $0.kind == .direct && $0.members == [member] }?.session?.sendEpoch ?? 0) >= 1
+            (snapshot.channels.first { $0.kind == .direct && $0.members == [member] }?.session?.sendEpoch ?? 0) >= 1
         }
     }
 

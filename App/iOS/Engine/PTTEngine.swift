@@ -7,7 +7,6 @@ import UIKit
 import UserNotifications
 import os
 import EPTTCore
-import EPTTCompat
 
 /// What the UI renders. Published to the main thread after every state change.
 struct EngineSnapshot {
@@ -55,8 +54,6 @@ struct EngineSnapshot {
     var joinRequests: [JoinRequest] = []
     /// Settings › Blocked people.
     var blocked: [BlockedPerson] = []
-    /// Contacts on an older build: protocol 1, not post-quantum (PROTOCOL.md §10.1).
-    var legacyContacts: Set<IdentityID> = []
     /// Recent link events per contact (key exchange, drops), newest last, for the contact page.
     var linkLog: [IdentityID: [String]] = [:]
 }
@@ -130,12 +127,6 @@ final class PTTEngine {
     private var state: PersistedState
     /// Session prekeys for forward secrecy. A class so the packet processor can read the
     /// current store through a closure without capturing `self` during init.
-    /// Protocol 1, for contacts still on a build from before protocol 2 (PROTOCOL.md §10.1).
-    private var legacy: LegacyLink?
-    /// Protocol-1 twins of protocol-2 packets, by the protocol-2 packet, for those contacts.
-    private var twins: [Data: Data] = [:]
-    private var twinOrder: [Data] = []
-
     private final class PrekeyBox {
         var store = PrekeyKeychain.load()
         var signed: SignedPrekey?
@@ -211,8 +202,6 @@ final class PTTEngine {
         /// Members left out because our session with them isn't post-quantum yet (or we have no
         /// key of theirs to seal to). Nothing is sent to them, not even through the relay.
         var unsecured: [String] = []
-        /// The protocol-1 burst key, when members on older builds get a protocol-1 copy.
-        var legacyKey: Data?
     }
     private var tx: Transmission?
     /// Channel requested from our UI while we wait for PushToTalk to grant the transmission.
@@ -277,9 +266,6 @@ final class PTTEngine {
         processor = PacketProcessor(local: identity, agreement: identity.keyAgreement(prekeys: { box.store },
                                                                                       oneTimeKeys: { box.oneTime }))
         builder = PacketBuilder(local: identity)
-        // Protocol 1 (classical only) is off: nothing is sent or accepted in it. Content waits for
-        // the post-quantum link ("Securing the link"); builds from before protocol 2 must update.
-        legacy = nil
         floor = FloorControl(localSender: identity.senderID)
         transport = UDPTransport(queue: queue)
         nearby = NearbyTransport(queue: queue)
@@ -298,7 +284,6 @@ final class PTTEngine {
             Store.save(state)
         }
         migrateToProtocol2()
-        settleProtocolLatches()
         Store.save(state)
         rebuildIndexes()
         rotatePrekeysIfNeeded()
@@ -686,17 +671,10 @@ final class PTTEngine {
             var targets: [SealTarget] = []
             var secured: [IdentityID] = []
             var unsecured: [String] = []
-            // Members still on an older build get a protocol-1 copy (PROTOCOL.md §10.1).
-            var legacyMembers: [Contact] = []
             var reasons: [String] = []
             for member in channel.members {
                 guard let i = contactsBySender[member.senderID] else { continue }
-                if peerProtocol(member.senderID) == .classical {
-                    // No post-quantum link yet: protocol 1, which every build reads. Keep
-                    // trying to upgrade.
-                    legacyMembers.append(state.contacts[i])
-                    rekeyIfDue(state.contacts[i])
-                } else if let target = sealTarget(forContactAt: i) {
+                if let target = sealTarget(forContactAt: i) {
                     targets.append(target)
                     secured.append(member)
                 } else {
@@ -707,7 +685,7 @@ final class PTTEngine {
                     rekeyIfDue(state.contacts[i])
                 }
             }
-            guard !targets.isEmpty || !legacyMembers.isEmpty else {
+            guard !targets.isEmpty else {
                 emit(.message("Can't send yet: " + reasons.joined(separator: "; ")))
                 _ = floor.releaseTalk()
                 // Hold the steady "no link" tone until the button is released (with PushToTalk the
@@ -720,8 +698,7 @@ final class PTTEngine {
                 emit(.message("Not sent to \(unsecured.joined(separator: ", ")) yet: " + reasons.joined(separator: "; ")))
             }
             save()   // one-time keys were used up
-            let peer = legacyPeer(channel)
-            channel.members = secured + legacyMembers.map(\.id)
+            channel.members = secured
             let outgoing = try OutgoingBurst(identity: identity, channelID: channel.id, burstID: burst,
                                              timestamp: timestamp, targets: targets,
                                              codec: audio.captureCodec.codec,
@@ -733,17 +710,6 @@ final class PTTEngine {
             var t = Transmission(channel: channel, burst: burst, burstKey: outgoing.burstKey, startPacket: packet,
                                  backlog: BurstBacklog(burst: burst))
             t.unsecured = unsecured
-            if !legacyMembers.isEmpty, var link = legacy {
-                let codec = audio.captureCodec
-                let start = try link.startBurst(channel: channel, peer: peer, burstID: burst, timestamp: timestamp,
-                                                recipients: legacyMembers.map { ($0.identity, $0.reachability.prekey) },
-                                                codec: codec.codec.rawValue, sampleRate: codec.sampleRate,
-                                                frameMilliseconds: codec.frameMilliseconds,
-                                                allowsReplay: state.settings.allowReplay)
-                legacy = link
-                registerTwin(packet, start.packet)
-                t.legacyKey = start.burstKey
-            }
             t.backlog.append(packet)
             tx = t
             for member in channel.members {
@@ -780,12 +746,6 @@ final class PTTEngine {
             let packet = try builder.sealBurst(.voice, plaintext: VoiceBody.encode(t.pending), keys: t.channel.keys,
                                                burstID: t.burst, burstKey: t.burstKey, seq: t.nextFrameIndex,
                                                group: t.channel.kind == .group)
-            if let key = t.legacyKey, var link = legacy {
-                registerTwin(packet, try? link.sealBurst(.voice, plaintext: VoiceBody.encode(t.pending), channel: t.channel,
-                                                         peer: legacyPeer(t.channel), burstID: t.burst, burstKey: key,
-                                                         seq: t.nextFrameIndex))
-                legacy = link
-            }
             t.nextFrameIndex += UInt32(t.pending.count)
             t.pending.removeAll()
             t.backlog.append(packet)
@@ -807,12 +767,6 @@ final class PTTEngine {
         let endPacket = try? builder.sealBurst(.burstEnd, plaintext: end.encoded, keys: t.channel.keys,
                                                burstID: t.burst, burstKey: t.burstKey, seq: t.nextFrameIndex,
                                                group: t.channel.kind == .group)
-        if let endPacket, let key = t.legacyKey, var link = legacy {
-            registerTwin(endPacket, try? link.sealBurst(.burstEnd, plaintext: end.encoded, channel: t.channel,
-                                                        peer: legacyPeer(t.channel), burstID: t.burst, burstKey: key,
-                                                        seq: t.nextFrameIndex))
-            legacy = link
-        }
         if let endPacket {
             // Three copies 40 ms apart; receivers drop the duplicates.
             for i in 0..<3 {
@@ -984,14 +938,11 @@ final class PTTEngine {
             guard let sealed = try? builder.seal(.wake, plaintext: wake.encoded, keys: t.channel.keys, messageID: t.burst,
                                                  group: t.channel.kind == .group)
             else { return }
-            if t.legacyKey != nil {
-                registerTwin(sealed, legacyTwin(.wake, plaintext: wake.encoded, channel: t.channel, messageID: t.burst))
-            }
             packet = sealed
             if tx?.burst == t.burst { tx?.wakePacket = sealed }
         }
         noteWake(contact, "sending…")
-        guard let wire = singleWire(packet, for: contact.senderID) else { return }
+        guard let wire = shield(packet) else { return }
         apns.sendWake(wire, to: contact) { [weak self] failure in
             self?.queue.async {
                 guard let self else { return }
@@ -1026,16 +977,7 @@ final class PTTEngine {
             let alert = CallAlert(name: state.settings.displayName, timestamp: currentTimestamp(), text: text)
             let messageID = MessageID.random()
             let plaintext: Data
-            if peerProtocol(contact.senderID) == .classical {
-                // No post-quantum link yet: protocol 1, text and all, under its classical channel key.
-                guard var link = legacy,
-                      let packet = legacyOnly(try? link.sealCallAlert(name: alert.name, timestamp: alert.timestamp, text: text,
-                                                                     channel: channel, peer: contact.identity,
-                                                                     messageID: messageID)) else { return }
-                legacy = link
-                deliverCallAlert(packet, to: contact)
-                return
-            } else if let text, !text.isEmpty {
+            if let text, !text.isEmpty {
                 // Typed text is content: sealed like a burst, so only post-quantum and per message.
                 guard let target = sealTarget(forContactAt: i),
                       let sealed = try? alert.encoded(sealingTextFor: target, channelID: channel.id, messageID: messageID)
@@ -1051,9 +993,6 @@ final class PTTEngine {
             }
             guard let packet = try? builder.seal(.callAlert, plaintext: plaintext, keys: channel.keys,
                                                  messageID: messageID) else { return }
-            if text?.isEmpty ?? true {
-                registerTwin(packet, legacyTwin(.callAlert, plaintext: alert.encoded, channel: channel, messageID: messageID))
-            }
             deliverCallAlert(packet, to: contact)
         }
     }
@@ -1066,12 +1005,12 @@ final class PTTEngine {
             }
             // Not connected: try their last known address, then a push notification (shows at
             // once, with the alert sound), falling back to the relay.
-            sendToCandidates(packet, for: contact.senderID, contact.reachability.candidates)
+            sendToCandidates(packet, contact.reachability.candidates)
             guard let apns, contact.reachability.apnsDeviceToken != nil else {
                 relayCallAlert(packet, to: contact)
                 return
             }
-            guard let wire = singleWire(packet, for: contact.senderID) else { return }
+            guard let wire = shield(packet) else { return }
             apns.sendAlert(wire, to: contact) { [weak self] failure in
                 self?.queue.async {
                     guard let self else { return }
@@ -1086,7 +1025,7 @@ final class PTTEngine {
 
     private func relayCallAlert(_ packet: Data, to contact: Contact, pushFailure: String? = nil) {
             guard let relay, state.settings.relayEnabled, let mailbox = contact.reachability.relayMailbox,
-                  let payload = Relay.encode(packets: wireForms(packet, for: contact.senderID)) else {
+                  let payload = Relay.encode(packets: shieldAll([packet])) else {
                 emit(.message("Call alert to \(contact.name) may not arrive: "
                               + (pushFailure.map { "push \($0), and " } ?? "")
                               + "the iCloud relay isn't available"))
@@ -1114,25 +1053,14 @@ final class PTTEngine {
         queue.async { self.handleDatagram(packet, from: nil) }
     }
 
-    /// A packet as it arrived on the wire: shielded (PROTOCOL.md §6.6), or a bare protocol-1
-    /// packet from a contact on an older build (§10.1).
+    /// A packet as it arrived on the wire: shielded (PROTOCOL.md §6.6). Anything that doesn't
+    /// open under a key we hold is dropped.
     private func handleDatagram(_ wire: Data, from endpoint: PeerPath?, relayed: Bool = false) {
-        guard let inner = innerPacket(wire) else { return }
+        guard let inner = unshield(wire) else { return }
         handleInner(inner, from: endpoint, relayed: relayed)
     }
 
-    /// The protocol-2 inner packet, or the packet itself if it may be protocol 1 (which carries
-    /// no shield; it still has to authenticate).
-    private func innerPacket(_ wire: Data) -> Data? {
-        unshield(wire) ?? (LegacyLink.looksLegacy(wire) ? wire : nil)
-    }
-
     private func handleInner(_ data: Data, from endpoint: PeerPath?, relayed: Bool = false) {
-        // Protocol 1 (version byte 1); protocol-2 inner packets carry version 2.
-        if data.first == 1 {
-            handleLegacy(data, from: endpoint, relayed: relayed)
-            return
-        }
         // Someone who scanned one of our group codes: not a contact yet, so not for the processor.
         if (try? PacketHeader(packet: data))?.type == .groupJoin {
             // A push can sit a while before it's seen: allow it the relay's age.
@@ -1189,15 +1117,11 @@ final class PTTEngine {
         handleInbound(inbound, from: endpoint, relayed: relayed)
     }
 
-    /// An authenticated message, whichever protocol it came in.
+    /// An authenticated message.
     private func handleInbound(_ inbound: InboundPacket, from endpoint: PeerPath?, relayed: Bool) {
         let sender = inbound.header.senderID
         // Blocked: nothing from them, by any path, before anything else happens.
         guard !blockedSenders.contains(sender) else { return }
-        // Heard under a post-quantum epoch: they've confirmed it, so protocol 1 is over with them.
-        if !inbound.isLegacy, inbound.channel.kind == .direct, inbound.header.epoch >= 1, let contact = self.contact(sender) {
-            latchReceive(contact)
-        }
         // They sealed this under a newer epoch of our session: they hold it, so we switch to it.
         if inbound.channel.kind == .direct, let i = channelIndex[inbound.channel.id],
            var session = state.channels[i].session, inbound.header.epoch > session.sendEpoch {
@@ -1205,7 +1129,6 @@ final class PTTEngine {
             session.peerUsed(epoch: inbound.header.epoch)
             state.channels[i].apply(session: session)
             save()
-            if session.sendEpoch >= 1, let contact = self.contact(sender) { latchReceive(contact) }
             if !wasSecure, session.sendEpoch >= 1, let contact = self.contact(sender) { sessionSecured(with: contact) }
             noteLink(state.channels[i].members.first, "confirmed: sending under epoch \(session.sendEpoch)")
         }
@@ -1393,16 +1316,16 @@ final class PTTEngine {
     /// (once per message) through the relay.
     private func deliverRekey(_ packets: [Data], relayKey: String, to contact: Contact) {
         if isLinked(contact.senderID), let link = links[contact.senderID] {
-            for packet in packets { send(packet, to: contact.senderID, via: link.endpoint) }
+            for packet in packets { send(packet, via: link.endpoint) }
             return
         }
-        for packet in packets { sendToCandidates(packet, for: contact.senderID, contact.reachability.candidates) }
+        for packet in packets { sendToCandidates(packet, contact.reachability.candidates) }
         // Each fragment also as a silent push (once per offer or accept): the other phone
         // handles it in the background, so the exchange completes without either app open.
         let first = offersRelayed.insert(relayKey).inserted
         if first, let apns {
             for packet in packets {
-                if let wire = singleWire(packet, for: contact.senderID) { apns.sendBackground(wire, to: contact) }
+                if let wire = shield(packet) { apns.sendBackground(wire, to: contact) }
             }
         }
         guard first, let relay, state.settings.relayEnabled,
@@ -1497,7 +1420,6 @@ final class PTTEngine {
         noteLink(contact.id, "accept for offer \(accept.offerID.bytes.prefix(2).hex) received: "
                  + (done ? "now at epoch \(session.epoch)" : "doesn't match our pending offer (\(session.hasPendingOffer ? "have one" : "none"))"))
         guard done else { return }
-        latchProtocol2(contact)
         state.channels[i].apply(session: session)
         lastOfferSent[state.channels[i].id] = nil
         save()
@@ -1583,14 +1505,14 @@ final class PTTEngine {
     /// a notification and wakes their phone, which would answer the same way.
     private func deliverConfirmation(_ packet: Data, to contact: Contact, force: Bool) {
         if let link = links[contact.senderID], isLinked(contact.senderID) {
-            send(packet, to: contact.senderID, via: link.endpoint)
+            send(packet, via: link.endpoint)
             return
         }
         sendAnyway(packet, to: contact)
         guard force || (isForeground && Date().timeIntervalSince(lastConfirmFar[contact.id] ?? .distantPast) > 1800)
         else { return }
         lastConfirmFar[contact.id] = Date()
-        if let apns, let wire = singleWire(packet, for: contact.senderID) { apns.sendBackground(wire, to: contact) }
+        if let apns, let wire = shield(packet) { apns.sendBackground(wire, to: contact) }
     }
 
     /// A HELLO under our current epoch, by every path including a silent push and the relay.
@@ -1762,7 +1684,6 @@ final class PTTEngine {
             return
         }
         processor.forgetBurst(sender: finished.sender, burst: finished.burst)
-        legacy?.forgetBurst(sender: finished.sender, burst: finished.burst)
         if finished.held {
             playoutTimer?.cancel()
             playoutTimer = nil
@@ -2137,28 +2058,19 @@ final class PTTEngine {
         return talker
     }
 
-    /// A pushed WAKE: protocol 2, or protocol 1 from a contact on an older build.
+    /// A pushed WAKE: shielded like everything else, or it isn't opened.
     private func openWakePush(_ wire: Data) -> InboundPacket? {
-        if let packet = unshield(wire) {
-            return try? processor.process(packet, channelLookup: { [self] in channel($0) },
-                                          memberLookup: { [self] in contact($0)?.identity },
-                                          pairSecret: pairSecrets)
-        }
-        guard LegacyLink.looksLegacy(wire), var link = legacy else { return nil }
-        defer { legacy = link }
-        guard let inbound = try? link.open(wire, maxAge: ReplayGuard.maxClockSkew,
-                                           channelLookup: { [self] in channel($0) },
-                                           identityLookup: { [self] in contact(id: $0)?.identity }),
-              !refusesProtocol1(from: inbound.header.senderID) else { return nil }
-        noteProtocol(1, from: inbound.header.senderID)
-        return inbound
+        guard let packet = unshield(wire) else { return nil }
+        return try? processor.process(packet, channelLookup: { [self] in channel($0) },
+                                      memberLookup: { [self] in contact($0)?.identity },
+                                      pairSecret: pairSecrets)
     }
 
     /// Punch towards the talker and tell them where we are (PROTOCOL.md §8.2).
     private func respondToWake(_ wake: Wake, from contact: Contact) {
         if let apns, let channel = self.directChannel(for: contact.id),
            let packet = helloPacket(replyRequested: true, keys: channel.keys, to: contact),
-           let wire = singleWire(packet, for: contact.senderID) {
+           let wire = shield(packet) {
             apns.sendBackground(wire, to: contact)
         }
         for attempt in 0..<20 {
@@ -2221,7 +2133,6 @@ final class PTTEngine {
         state.channels.removeAll { $0.kind == .direct && $0.members == [id] }
         state.settings.priorityContacts.removeAll { $0 == id }
         state.peerQuiet.removeAll { $0.id == id }
-        state.contactProtocols[id] = nil
         prekeys.oneTime.revoke(id)   // the keys we issued them: nobody else may use them
         saveOneTimeKeys()
         links[sender] = nil
@@ -2327,7 +2238,6 @@ final class PTTEngine {
             for member in channel.members {
                 guard let contact = self.contact(id: member), let direct = self.directChannel(for: member),
                       let packet = try? builder.seal(.groupLeave, plaintext: leave.encoded, keys: direct.keys) else { continue }
-                registerTwin(packet, legacyTwin(.groupLeave, plaintext: leave.encoded, channel: direct, messageID: .random()))
                 sendAnyway(packet, to: contact)
             }
             state.channels.removeAll { $0.id == id }
@@ -2349,7 +2259,6 @@ final class PTTEngine {
         lastLeaveReply[key] = Date()
         let leave = GroupLeave(timestamp: currentTimestamp(), groupID: id)
         guard let packet = try? builder.seal(.groupLeave, plaintext: leave.encoded, keys: direct.keys) else { return }
-        registerTwin(packet, legacyTwin(.groupLeave, plaintext: leave.encoded, channel: direct, messageID: .random()))
         sendAnyway(packet, to: inviter)
     }
 
@@ -2413,18 +2322,6 @@ final class PTTEngine {
         let invite = GroupInvite(timestamp: currentTimestamp(), name: channel.name, keys: channel.keys, memberCards: cards,
                                  removed: channel.removed ?? [])
         let messageID = MessageID.random()
-        if peerProtocol(contact.senderID) == .classical, state.contactProtocols[contact.id] == 1 {
-            // They're on an older build (we've heard protocol 1 from them): the group key goes to
-            // them in protocol 1 (classical), the only thing it reads. Anyone else gets the group
-            // key only under a post-quantum session (below), never classically.
-            guard var link = legacy,
-                  let packet = legacyOnly(try? link.sealInvite(invite, direct: direct, peer: contact.identity,
-                                                              prekey: contact.reachability.prekey, messageID: messageID))
-            else { return }
-            legacy = link
-            if links[contact.senderID] != nil { sendAnyway(packet, to: contact) } else { deliverAnyway(packet, to: contact) }
-            return
-        }
         // The group key only ever travels under a post-quantum session; until ours with this
         // contact is ready, the invite waits (it's re-sent once the exchange completes).
         guard let session = direct.session, session.isQuantumSafe,
@@ -2848,7 +2745,7 @@ final class PTTEngine {
             if let quiet = state.peerQuiet.first(where: { $0.id == contact.id }), !quiet.breaksThrough { continue }
             if let apns, let direct = directChannel(for: contact.id),
                let packet = helloPacket(replyRequested: true, keys: direct.keys, to: contact),
-               let wire = singleWire(packet, for: contact.senderID) {
+               let wire = shield(packet) {
                 apns.sendBackground(wire, to: contact)
             }
         }
@@ -3029,7 +2926,6 @@ final class PTTEngine {
     private func sendCard(to contact: Contact) {
         guard let direct = directChannel(for: contact.id), let card = try? myCard(for: contact),
               let packet = try? builder.seal(.card, plaintext: card.encoded, keys: direct.keys) else { return }
-        registerTwin(packet, legacyTwin(.card, plaintext: card.encoded, channel: direct, messageID: .random()))
         deliverAnyway(packet, to: contact)
     }
 
@@ -3038,7 +2934,7 @@ final class PTTEngine {
     private func deliverAnyway(_ packet: Data, to contact: Contact) {
         sendAnyway(packet, to: contact)
         guard let relay, state.settings.relayEnabled, let mailbox = contact.reachability.relayMailbox,
-              let payload = Relay.encode(packets: wireForms(packet, for: contact.senderID)) else { return }
+              let payload = Relay.encode(packets: shieldAll([packet])) else { return }
         Task { [weak self] in
             if let name = try? await relay.upload(payload: payload, tag: Relay.tag(mailbox: mailbox)) {
                 self?.queue.async {
@@ -3066,11 +2962,7 @@ final class PTTEngine {
         let hello = Hello(name: state.settings.displayName, timestamp: currentTimestamp(),
                           reachability: myReachability(for: contact),
                           flags: flags, heldOneTimeKeys: UInt16(clamping: contact.availableOneTimeKeys))
-        guard let packet = try? builder.seal(.hello, plaintext: hello.encoded, keys: keys) else { return nil }
-        if let direct = directChannel(for: contact.id) {
-            registerTwin(packet, legacyTwin(.hello, plaintext: hello.encoded, channel: direct, messageID: .random()))
-        }
-        return packet
+        return try? builder.seal(.hello, plaintext: hello.encoded, keys: keys)
     }
 
     private func sendHello(to contact: Contact, replyRequested: Bool = false, endpoints: [PeerPath],
@@ -3079,30 +2971,28 @@ final class PTTEngine {
               let packet = helloPacket(replyRequested: replyRequested, keys: channel.keys, to: contact, away: away,
                                        receipt: receipt)
         else { return }
-        for endpoint in endpoints { send(packet, to: contact.senderID, via: endpoint) }
-        sendToCandidates(packet, for: contact.senderID, candidates)
+        for endpoint in endpoints { send(packet, via: endpoint) }
+        sendToCandidates(packet, candidates)
     }
 
-    private func sendToCandidates(_ packet: Data, for sender: SenderID, _ candidates: [Candidate]) {
-        let wires = wireForms(packet, for: sender)
-        for candidate in candidates where candidate.isRoutable {
-            for wire in wires { transport.send(wire, to: candidate) }
-        }
+    private func sendToCandidates(_ packet: Data, _ candidates: [Candidate]) {
+        guard let wire = shield(packet) else { return }
+        for candidate in candidates where candidate.isRoutable { transport.send(wire, to: candidate) }
     }
 
     /// Sends over live links only.
     private func send(_ packet: Data, to senders: Set<SenderID>) {
         for sender in senders {
-            if let link = links[sender] { send(packet, to: sender, via: link.endpoint) }
+            if let link = links[sender] { send(packet, via: link.endpoint) }
         }
     }
 
     /// Control messages: use the live link if there is one, otherwise the last known candidates.
     private func sendAnyway(_ packet: Data, to contact: Contact) {
         if let link = links[contact.senderID] {
-            send(packet, to: contact.senderID, via: link.endpoint)
+            send(packet, via: link.endpoint)
         } else {
-            sendToCandidates(packet, for: contact.senderID, contact.reachability.candidates)
+            sendToCandidates(packet, contact.reachability.candidates)
         }
     }
 
@@ -3152,15 +3042,12 @@ final class PTTEngine {
 
         // Anyone we couldn't reach directly goes to the relay, or gets a reason why not.
         var relayable: [(contact: Contact, mailbox: Data, payload: Data)] = []
-        // Each member's copy in the protocol they speak (an older build gets protocol 1).
+        // One payload, built once, for every member who gets the relay copy.
         var shared: Data??
-        func relayPayload(for contact: Contact) -> Data? {
+        func relayPayload() -> Data? {
             guard t.nextFrameIndex > 0 else { return nil }
-            if peerProtocol(contact.senderID) == .current {
-                if shared == nil { shared = .some(Relay.encode(packets: shieldAll(packets))) }
-                return shared ?? nil
-            }
-            return Relay.encode(packets: packets.flatMap { wireForms($0, for: contact.senderID) })
+            if shared == nil { shared = .some(Relay.encode(packets: shieldAll(packets))) }
+            return shared ?? nil
         }
         for name in t.unsecured {
             legs.append(.init(peer: name, route: .failed,
@@ -3169,7 +3056,7 @@ final class PTTEngine {
         }
         for contact in missed {
             let reason: String?
-            let payload = relayPayload(for: contact)
+            let payload = relayPayload()
             if t.nextFrameIndex == 0 || payload == nil {
                 reason = "nothing was recorded"
             } else if relay == nil {
@@ -3341,7 +3228,7 @@ final class PTTEngine {
     private func playNextRelayed() {
         guard rx == nil, tx == nil, !relayQueue.isEmpty else { return }
         let next = relayQueue.removeFirst()
-        let inner = next.packets.compactMap(innerPacket)
+        let inner = next.packets.compactMap(unshield)
         if RelayInbox.isReplayedCopy(inner, record: next.record) {
             // An old message posted again under a new record: don't play it twice.
             log.notice("Skipped a replayed relay record")
@@ -3452,165 +3339,9 @@ final class PTTEngine {
         }
     }
 
-    /// Sends a packet to one contact on one path, in the protocol they speak.
-    private func send(_ packet: Data, to sender: SenderID, via path: PeerPath) {
-        for wire in wireForms(packet, for: sender) { sendWire(wire, via: path) }
-    }
-
-    // MARK: - Contacts on older builds (protocol 1, PROTOCOL.md §10.1)
-
-    /// `.current`: our post-quantum link with them is up (or was): protocol 2 only, for good.
-    /// `.classical`: not yet. Content goes in protocol 1, which every build reads; control
-    /// messages go in both, so the post-quantum exchange can happen when they run protocol 2.
-    private enum PeerProtocol { case classical, current }
-
-    private func peerProtocol(_ sender: SenderID) -> PeerProtocol {
-        // Everyone is on protocol 2: a contact without a post-quantum session yet gets nothing
-        // with content in it, never a classical copy.
-        .current
-    }
-
-    /// Protocol 1 from them is refused once they've been heard under a post-quantum epoch
-    /// (3): before that, they may still be waiting to confirm it and sending protocol 1.
-    private func refusesProtocol1(from sender: SenderID) -> Bool {
-        guard let contact = self.contact(sender) else { return false }
-        return state.contactProtocols[contact.id] == 3
-    }
-
-    /// Records that a contact spoke protocol 1 (shown as "older app"); changes nothing once latched.
-    private func noteProtocol(_ version: UInt8, from sender: SenderID) {
-        guard version == 1, let contact = self.contact(sender), state.contactProtocols[contact.id] == nil else { return }
-        state.contactProtocols[contact.id] = 1
-        save()
-        publish()
-    }
-
-    /// The post-quantum link with a contact is up: from now on protocol 2 only, both ways.
-    private func latchProtocol2(_ contact: Contact) {
-        guard (state.contactProtocols[contact.id] ?? 0) < 2 else { return }
-        let was = state.contactProtocols[contact.id]
-        state.contactProtocols[contact.id] = 2
-        save()
-        publish()
-        noteLink(contact.id, "post-quantum link up: protocol 2 from now on")
-        if was == 1 { emit(.message("\(contact.name) updated: your link is post-quantum from now on")) }
-    }
-
-    /// They spoke protocol 2 under a post-quantum epoch: protocol 1 from them is refused for good.
-    private func latchReceive(_ contact: Contact) {
-        guard state.contactProtocols[contact.id] != 3 else { return }
-        latchProtocol2(contact)
-        state.contactProtocols[contact.id] = 3
-        save()
-    }
-
-    /// Latches wherever the post-quantum link is up. Only ever raises a latch: lowering one at
-    /// launch would let protocol 1 back in, and an attacker who blocks protocol 2 could then
-    /// keep the pair classical. A latched contact without a post-quantum session gets nothing
-    /// until the link is re-established (never a protocol-1 copy).
-    private func settleProtocolLatches() {
-        for contact in state.contacts {
-            let secure = (directChannel(for: contact.id)?.session?.sendEpoch ?? 0) >= 1
-            if secure, (state.contactProtocols[contact.id] ?? 0) < 2 { state.contactProtocols[contact.id] = 2 }
-        }
-    }
-
-    /// Keeps the protocol-1 copy of a protocol-2 packet, for contacts who haven't updated.
-    private func registerTwin(_ packet: Data, _ twin: Data?) {
-        guard let twin, twins[packet] == nil else { return }
-        twins[packet] = twin
-        twinOrder.append(packet)
-        // A burst is at most ~1000 packets; keep a few bursts' worth.
-        while twinOrder.count > 4096 { twins[twinOrder.removeFirst()] = nil }
-    }
-
-    /// Protocol-1 only: sent as is to contacts on older builds, never to anyone else.
-    private func legacyOnly(_ packet: Data?) -> Data? {
-        guard let packet else { return nil }
-        registerTwin(packet, packet)
-        return packet
-    }
-
-    /// A contact on protocol 2 gets the shielded packet. One on an older build gets its
-    /// protocol-1 twin, if it has one. One we haven't heard from since updating gets both, so
-    /// whichever build they run understands.
-    private func wireForms(_ packet: Data, for sender: SenderID) -> [Data] {
-        let isLegacyOnly = twins[packet] == packet
-        switch peerProtocol(sender) {
-        case .current:
-            return isLegacyOnly ? [] : shield(packet).map { [$0] } ?? []
-        case .classical:
-            // Content they can only open in protocol 1 (its keys are protocol 1's): just that copy.
-            if let twin = twins[packet], isLegacyOnly || isContent(packet) { return [twin] }
-            // Control: both, whichever build they run.
-            return (isLegacyOnly ? [] : shield(packet).map { [$0] } ?? []) + (twins[packet].map { [$0] } ?? [])
-        }
-    }
-
-    private func isContent(_ packet: Data) -> Bool {
-        guard let type = (try? PacketHeader(packet: packet))?.type else { return false }
-        switch type {
-        case .burstStart, .voice, .burstEnd, .wake, .callAlert, .groupInvite: return true
-        default: return false
-        }
-    }
-
-    /// One wire packet (a push or a relay record carries one form): protocol 2 once the
-    /// post-quantum link is up; before that the protocol-1 copy when there is one.
-    private func singleWire(_ packet: Data, for sender: SenderID) -> Data? {
-        if peerProtocol(sender) == .classical, let twin = twins[packet] { return twin }
-        return twins[packet] == packet ? nil : shield(packet)
-    }
-
-    /// For a protocol-1 copy: the peer of a direct channel (talk groups don't need one).
-    private func legacyPeer(_ channel: Channel) -> PublicIdentity? {
-        channel.kind == .direct ? channel.members.first.flatMap { contact(id: $0)?.identity } : nil
-    }
-
-    /// Whether anyone in `channel` might need a protocol-1 copy.
-    private func needsTwin(_ channel: Channel) -> Bool {
-        channel.members.contains { peerProtocol($0.senderID) != .current }
-    }
-
-    /// The protocol-1 twin of a control message, if anyone in the channel may need it.
-    private func legacyTwin(_ type: PacketType, plaintext: Data, channel: Channel, messageID: MessageID) -> Data? {
-        guard needsTwin(channel), var link = legacy else { return nil }
-        let twin = try? link.seal(type, plaintext: plaintext, channel: channel, peer: legacyPeer(channel), messageID: messageID)
-        legacy = link
-        return twin
-    }
-
-    private func handleLegacy(_ data: Data, from endpoint: PeerPath?, relayed: Bool) {
-        guard var link = legacy else { return }
-        let inbound: InboundPacket
-        do {
-            inbound = try link.open(data, maxAge: relayed ? Relay.lifetime : ReplayGuard.maxClockSkew,
-                                    channelLookup: { [self] in channel($0) },
-                                    identityLookup: { [self] in contact(id: $0)?.identity })
-            legacy = link
-        } catch InboundError.unknownBurst {
-            legacy = link
-            if !relayed, let burst = LegacyLink.messageID(of: data) { earlyPackets.append((data, endpoint), for: burst) }
-            return
-        } catch InboundError.replay {
-            legacy = link
-            if let endpoint, let sender = LegacyLink.senderID(of: data), peerProtocol(sender) == .classical {
-                noteHeard(sender, at: endpoint)
-            }
-            return
-        } catch {
-            legacy = link
-            log.debug("Dropped protocol-1 packet: \(String(describing: error), privacy: .public)")
-            return
-        }
-        let sender = inbound.header.senderID
-        // Downgrade lock: a contact who has spoken protocol 2 is never believed in protocol 1.
-        guard !refusesProtocol1(from: sender) else {
-            log.notice("Dropped a protocol-1 packet from a contact on protocol 2")
-            return
-        }
-        noteProtocol(1, from: sender)
-        handleInbound(inbound, from: endpoint, relayed: relayed)
+    /// Shields a packet and sends it on one path. Nothing leaves unshielded.
+    private func send(_ packet: Data, via path: PeerPath) {
+        if let wire = shield(packet) { sendWire(wire, via: path) }
     }
 
     // MARK: - Packet shield (PROTOCOL.md §6.6)
@@ -3728,7 +3459,6 @@ final class PTTEngine {
                   contacts: state.contacts.map(\.forSync), channels: state.channels,
                   selectedChannel: state.settings.selectedChannel,
                   relayMailbox: relayMailbox, pushKey: pushKey, oneTimeKeys: prekeys.oneTime,
-                  contactProtocols: state.contactProtocols,
                   blocked: state.blocked.isEmpty ? nil : state.blocked.map(\.id),
                   joinCodesLive: !liveJoinCodes.isEmpty)
     }
@@ -3868,7 +3598,6 @@ final class PTTEngine {
         adjustHousekeepingRate()
         var snapshot = EngineSnapshot()
         snapshot.contacts = state.contacts
-        snapshot.legacyContacts = []   // protocol 1 is off; nobody is treated as an older build
         snapshot.linkLog = linkLog
         snapshot.channels = state.channels
         snapshot.settings = state.settings

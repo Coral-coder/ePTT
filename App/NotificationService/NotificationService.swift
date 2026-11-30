@@ -23,7 +23,7 @@ final class NotificationService: UNNotificationServiceExtension {
             let sync = RelayInbox.loadSnapshot()
             // Someone scanned our talk group code: shielded with the code's key, which only the
             // app holds, so nothing here opens it. The app sorts it out when it next runs.
-            if sync.map({ $0.unshield(packet) == nil && !$0.isLegacyFromContact(packet) }) ?? true {
+            if sync.map({ $0.unshield(packet) == nil }) ?? true {
                 RelayInbox.keepPushed(packet)
                 if sync?.joinCodesLive ?? true {
                     content.title = "Talk group request"
@@ -84,10 +84,7 @@ final class NotificationService: UNNotificationServiceExtension {
             defer { self?.deliver() }
             guard let payload = try? await relay.fetch(recordName: record) else { return }
             // The same message already played from another record: a replay.
-            // Protocol-1 packets from contacts on older builds count too (they aren't shielded).
-            let packets = ((try? Relay.decode(payload)) ?? []).compactMap { wire in
-                sync.unshield(wire) ?? (sync.isLegacyFromContact(wire) ? wire : nil)
-            }
+            let packets = ((try? Relay.decode(payload)) ?? []).compactMap { sync.unshield($0) }
             if RelayInbox.isReplayedCopy(packets, record: record) {
                 self?.showGeneric(content)
                 return

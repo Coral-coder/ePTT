@@ -2,7 +2,6 @@ import AVFoundation
 import Foundation
 import Security
 import EPTTCore
-import EPTTCompat
 
 /// What lets the notification service extension play a relayed message while NXTPTT itself is
 /// suspended, without a push key: iCloud notifies us of a new relay record, the extension opens
@@ -384,14 +383,13 @@ enum RelayInbox {
         guard let local = try? LocalIdentity(signingSeed: sync.signingSeed, keyAgreementSeed: sync.keyAgreementSeed),
               let packets = try? Relay.decode(payload) else { return nil }
         var processor = PacketProcessor(local: local, agreement: sync.keyAgreement(local))
-        var legacy = sync.legacyLink()   // contacts on an older build
         var start: BurstStart?
         var talker = "NXTPTT"
         var sender: SenderID?
         var channelName = ""
         var frames: [UInt32: Data] = [:]
         for packet in packets {
-            guard let inbound = sync.open(packet, processor: &processor, legacy: &legacy) else { continue }
+            guard let inbound = sync.open(packet, processor: &processor) else { continue }
             if let keyID = inbound.openedKeyID, OneTimeKeyStore.isOneTime(keyID) { noteOneTimeKeyUsed(keyID) }
             switch inbound.message {
             case .burstStart(let s):
@@ -434,9 +432,8 @@ enum RelayInbox {
         else { return nil }
         let packets = wire
         var processor = PacketProcessor(local: local, agreement: sync.keyAgreement(local))
-        var legacy = sync.legacyLink()   // contacts on an older build
         for packet in packets {
-            guard let inbound = sync.open(packet, processor: &processor, legacy: &legacy),
+            guard let inbound = sync.open(packet, processor: &processor),
                   case .callAlert(let alert) = inbound.message else { continue }
             if let keyID = inbound.openedKeyID, OneTimeKeyStore.isOneTime(keyID) { noteOneTimeKeyUsed(keyID) }
             let name = sync.contacts.first { $0.senderID == inbound.header.senderID }?.name ?? alert.name
@@ -462,12 +459,6 @@ enum RelayInbox {
 
     private static func relayedIDs(_ packets: [Data]) -> [String] {
         packets.compactMap { packet in
-            if packet.first == 1 {
-                // Protocol 1 (an older build): its clear header names the sender and message.
-                guard LegacyLink.looksLegacy(packet), let sender = LegacyLink.senderID(of: packet),
-                      let message = LegacyLink.messageID(of: packet) else { return nil }
-                return (sender.bytes + message.bytes).base64EncodedString()
-            }
             guard let header = try? PacketHeader(packet: packet),
                   header.type == .burstStart || header.type == .callAlert else { return nil }
             return (header.senderID.bytes + header.messageID.bytes).base64EncodedString()
@@ -529,7 +520,7 @@ enum RelayInbox {
         // Join requests are shielded with a join code's key, which the snapshot doesn't carry;
         // anything nothing of ours opens is reported as a possible request.
         guard let sync else { return true }
-        return packets.contains { sync.unshield($0) == nil && !sync.isLegacyFromContact($0) }
+        return packets.contains { sync.unshield($0) == nil }
     }
 
     // MARK: - One-time keys used here (the app deletes them)
@@ -557,9 +548,8 @@ enum RelayInbox {
         guard let local = try? LocalIdentity(signingSeed: sync.signingSeed, keyAgreementSeed: sync.keyAgreementSeed),
               let packets = try? Relay.decode(payload) else { return nil }
         var processor = PacketProcessor(local: local, agreement: sync.keyAgreement(local))
-        var legacy = sync.legacyLink()   // contacts on an older build
         for packet in packets {
-            guard let inbound = sync.open(packet, processor: &processor, legacy: &legacy),
+            guard let inbound = sync.open(packet, processor: &processor),
                   case .groupInvite(let invite) = inbound.message else { continue }
             let from = sync.contacts.first { $0.senderID == inbound.header.senderID }?.name ?? "Someone"
             return (invite.name, from)
@@ -571,9 +561,8 @@ enum RelayInbox {
         guard let local = try? LocalIdentity(signingSeed: sync.signingSeed, keyAgreementSeed: sync.keyAgreementSeed),
               let packets = try? Relay.decode(payload) else { return nil }
         var processor = PacketProcessor(local: local, agreement: sync.keyAgreement(local))
-        var legacy = sync.legacyLink()   // contacts on an older build
         for packet in packets {
-            guard let inbound = sync.open(packet, processor: &processor, legacy: &legacy),
+            guard let inbound = sync.open(packet, processor: &processor),
                   case .card(let card) = inbound.message else { continue }
             return card.name
         }

@@ -23,18 +23,6 @@ public struct InboundPacket: Equatable {
     public let message: InboundMessage
     /// For a BURST_START or a call alert with text: the local key its envelope was sealed to.
     public var openedKeyID: UInt32? = nil
-    /// Arrived in protocol 1 (classical), from a contact who hasn't updated (PROTOCOL.md §10.1).
-    public var isLegacy = false
-
-    public init(header: PacketHeader, channel: Channel, sender: PublicIdentity, message: InboundMessage,
-                openedKeyID: UInt32? = nil, isLegacy: Bool = false) {
-        self.header = header
-        self.channel = channel
-        self.sender = sender
-        self.message = message
-        self.openedKeyID = openedKeyID
-        self.isLegacy = isLegacy
-    }
 }
 
 public enum InboundError: Error, Equatable {
