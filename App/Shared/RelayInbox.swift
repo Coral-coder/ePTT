@@ -64,7 +64,7 @@ enum RelayInbox {
         // is worth restoring (the keys it goes with never leave this device); the folders and
         // files that matter are marked one by one below and don't count on this.
         excludeFromBackup(container)
-        for url in [soundsDirectory, heldDirectory, lastDataURL, lastInfoURL, ledgerURL].compactMap({ $0 }) {
+        for url in [soundsDirectory, heldDirectory, lastDataURL, lastInfoURL, ledgerURL, relayedURL].compactMap({ $0 }) {
             excludeFromBackup(url)
         }
     }
@@ -527,7 +527,11 @@ enum RelayInbox {
         if seen.count > 1000 {
             for (key, _) in seen.sorted(by: { $0.value.date < $1.value.date }).prefix(seen.count - 1000) { seen[key] = nil }
         }
-        if let data = try? JSONEncoder().encode(seen) { try? data.write(to: url, options: .atomic) }
+        // Sender and message IDs with dates: who talked and when, so out of backups as well.
+        if let data = try? JSONEncoder().encode(seen) {
+            try? data.write(to: url, options: .atomic)
+            excludeFromBackup(url)
+        }
     }
 
     private static var pushedURL: URL? { container?.appendingPathComponent("pushed-packets.json") }
