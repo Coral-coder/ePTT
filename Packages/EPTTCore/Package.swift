@@ -10,7 +10,8 @@ let package = Package(
     ],
     dependencies: [
         // CryptoKit on Apple platforms; swift-crypto provides the same API on Linux (CI).
-        .package(url: "https://github.com/apple/swift-crypto.git", "4.0.0"..<"5.0.0"),
+        // Pinned to one release, so a test run always exercises the same code; raise it by hand.
+        .package(url: "https://github.com/apple/swift-crypto.git", exact: "4.5.2"),
     ],
     targets: [
         .target(
