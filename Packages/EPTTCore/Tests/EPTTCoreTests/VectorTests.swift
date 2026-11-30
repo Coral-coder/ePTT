@@ -203,6 +203,22 @@ final class VectorTests: XCTestCase {
         XCTAssertEqual(hello.encoded, plaintext)
     }
 
+    /// A group packet we built against the reference's: everything before the signature must be
+    /// the same bytes, and both signatures must verify. The signature bytes themselves are only
+    /// compared where signing is deterministic: CryptoKit's Ed25519 is randomized (a fresh,
+    /// equally valid signature every time), swift-crypto's follows RFC 8032 to the letter.
+    private func assertSameGroupPacket(_ ours: Data, _ reference: Data, signer: PublicIdentity,
+                                       file: StaticString = #filePath, line: UInt = #line) throws {
+        let n = PacketCrypto.groupSignatureLength
+        XCTAssertEqual(ours.count, reference.count, file: file, line: line)
+        XCTAssertEqual(ours.dropLast(n), reference.dropLast(n), file: file, line: line)
+        XCTAssertNotNil(PacketCrypto.verifyGroupSignature(ours, sender: signer), file: file, line: line)
+        XCTAssertNotNil(PacketCrypto.verifyGroupSignature(reference, sender: signer), file: file, line: line)
+        #if !canImport(CryptoKit)
+        XCTAssertEqual(ours, reference, file: file, line: line)
+        #endif
+    }
+
     func testGroupBurstPackets() throws {
         let d = try dict("group_burst")
         let carol = try identity("carol"), alice = try identity("alice"), bob = try identity("bob")
@@ -284,13 +300,13 @@ final class VectorTests: XCTestCase {
         let frames = try XCTUnwrap(d["voice_frames"] as? [String]).map { Data(hex: $0)! }
         let voice = try builder.sealBurst(.voice, plaintext: VoiceBody.encode(frames), keys: keys, burstID: burst,
                                           burstKey: burstKey, seq: UInt32(d["voice_seq"] as! Int), group: true)
-        XCTAssertEqual(voice, try hex("voice_packet", in: d))
+        try assertSameGroupPacket(voice, try hex("voice_packet", in: d), signer: carol.publicIdentity)
         XCTAssertEqual(try VoiceBody.decode(try hex("voice_plaintext", in: d)), frames)
 
         let end = BurstEnd(timestamp: timestamp + 900, frameCount: 9)
-        XCTAssertEqual(try builder.sealBurst(.burstEnd, plaintext: end.encoded, keys: keys, burstID: burst,
-                                             burstKey: burstKey, seq: UInt32(d["end_seq"] as! Int), group: true),
-                       try hex("end_packet", in: d))
+        try assertSameGroupPacket(try builder.sealBurst(.burstEnd, plaintext: end.encoded, keys: keys, burstID: burst,
+                                                        burstKey: burstKey, seq: UInt32(d["end_seq"] as! Int), group: true),
+                                  try hex("end_packet", in: d), signer: carol.publicIdentity)
         // The group signature is carol's, over everything before it.
         XCTAssertNotNil(PacketCrypto.verifyGroupSignature(voice, sender: carol.publicIdentity))
         XCTAssertNil(PacketCrypto.verifyGroupSignature(voice, sender: alice.publicIdentity))

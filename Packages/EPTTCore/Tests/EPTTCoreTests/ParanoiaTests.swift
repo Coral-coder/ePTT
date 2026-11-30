@@ -114,21 +114,27 @@ final class ParanoiaTests: XCTestCase {
     func testLostAcceptIsRecoveredWithoutDivergence() throws {
         var p = try pair(alice, bob)
         var sa = p.a.session!, sb = p.b.session!
-        let first = try sa.offer()
-        _ = try sb.receive(offer: first, channelID: p.b.id, localID: bob.id, peerID: alice.id)   // accept lost
+        // Explicit clocks: a responder only steps back for an offer made after the one it
+        // answered, and on a fast machine this whole test fits inside one millisecond.
+        let t = Date()
+        let first = try sa.offer(now: t)
+        _ = try sb.receive(offer: first, channelID: p.b.id, localID: bob.id, peerID: alice.id, now: t)   // accept lost
         // A retransmitted offer gets the very same accept back.
-        guard case .reply(let again) = try sb.receive(offer: first, channelID: p.b.id, localID: bob.id, peerID: alice.id),
-              case .reply(let original) = try sb.receive(offer: first, channelID: p.b.id, localID: bob.id, peerID: alice.id)
+        guard case .reply(let again) = try sb.receive(offer: first, channelID: p.b.id, localID: bob.id, peerID: alice.id,
+                                                      now: t),
+              case .reply(let original) = try sb.receive(offer: first, channelID: p.b.id, localID: bob.id, peerID: alice.id,
+                                                         now: t)
         else { return XCTFail() }
         XCTAssertEqual(again, original)
         // Or alice gives up and offers afresh from epoch 0: bob steps back and answers that one.
+        let later = t.addingTimeInterval(10)
         sa = p.a.session!
-        let second = try sa.offer()
+        let second = try sa.offer(now: later)
         XCTAssertNotEqual(second.offerID, first.offerID)
         guard case .reply(let acceptData) = try sb.receive(offer: second, channelID: p.b.id, localID: bob.id,
-                                                            peerID: alice.id) else { return XCTFail() }
+                                                            peerID: alice.id, now: later) else { return XCTFail() }
         XCTAssertTrue(try sa.receive(accept: PQAccept(decoding: acceptData), channelID: p.a.id, localID: alice.id,
-                                     peerID: bob.id))
+                                     peerID: bob.id, now: later))
         p.a.apply(session: sa)
         p.b.apply(session: sb)
         XCTAssertEqual(sa.epoch, 1)
