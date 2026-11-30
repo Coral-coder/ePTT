@@ -172,10 +172,9 @@ final class PadlinkVectorTests: XCTestCase {
         XCTAssertEqual(sealed.count, CallAlert.padSealedLength)
     }
 
-    /// The pad-mixed exchange of §7.1. The MAC inputs and tags come from the package. The
-    /// transcript and the root are computed here from their definitions, so that the vectors
-    /// are checked from Swift today; once the ratchet has its own functions for them, they
-    /// should be put in the place of `padTranscript` and `padRoot` below.
+    /// The pad-mixed exchange of §7.1: MAC inputs, tags, transcript and root, all from the
+    /// functions the ratchet itself uses (`PadMAC`, `PairSession.padTranscript`, `.padRatchet`,
+    /// `.padOfferVerifies`), against the Python reference's numbers.
     func testExchanges() throws {
         let channel = try channelID()
         for e in try list("exchanges") {
@@ -223,27 +222,34 @@ final class PadlinkVectorTests: XCTestCase {
             XCTAssertEqual(Poly1305.tag(key: seen.acceptKey, message: acceptInput), try hex("accept_tag", in: e))
             XCTAssertTrue(Poly1305.verify(tag: try hex("accept_tag", in: e), key: cell.acceptKey, message: acceptInput))
 
-            let transcript = try padTranscript(e, initiator: initiator, responder: responder, ref: ref)
+            // The messages as the ratchet sees them, and the ratchet's own derivations.
+            let offer = PQOffer(offerID: offerID, baseEpoch: baseEpoch, timestamp: 0,
+                                kemPublicKey: try hex("kem_public_key", in: e), dhPublicKey: try hex("dh_public_key", in: e),
+                                padRef: ref, padTag: try hex("offer_tag", in: e))
+            let accept = PQAccept(offerID: offerID, baseEpoch: baseEpoch, timestamp: 0,
+                                  kemCiphertext: try hex("kem_ciphertext", in: e),
+                                  dhPublicKey: try hex("dh_public_key_responder", in: e),
+                                  padRef: ref, padTag: try hex("accept_tag", in: e))
+            XCTAssertTrue(PairSession.padOfferVerifies(offer, cell: seen, channelID: channel, localID: responder,
+                                                       peerID: initiator))
+            XCTAssertFalse(PairSession.padOfferVerifies(offer, cell: seen, channelID: channel, localID: initiator,
+                                                        peerID: responder), "the roles are under the tag")
+            let transcript = PairSession.padTranscript(offer: offer, accept: accept, a: initiator, b: responder, padRef: ref)
             XCTAssertEqual(transcript, try hex("transcript", in: e))
-            let unmasked = Primitives.hkdf(ikm: try hex("kem_ss", in: e) + (try hex("dh", in: e)), salt: try hex("root", in: e),
-                                           info: Primitives.v2("ratchet") + transcript)
+            XCTAssertEqual(PairSession.padTranscript(offer: offer, accept: accept, a: responder, b: initiator, padRef: ref),
+                           transcript, "the same on both phones")
+            XCTAssertNotEqual(PairSession.transcript(offer: offer, accept: accept, a: initiator, b: responder), transcript)
+            let kemSecret = try hex("kem_ss", in: e), dhSecret = try hex("dh", in: e), root = try hex("root", in: e)
+            let unmasked = PairSession.ratchet(root: root, kemSecret: kemSecret, dhSecret: dhSecret, transcript: transcript)
             XCTAssertEqual(unmasked, try hex("root_unmasked", in: e))
-            XCTAssertEqual(padRoot(unmasked: unmasked, mask: cell.mask), try hex("root_next", in: e))
+            XCTAssertEqual(PairSession.padRatchet(root: root, kemSecret: kemSecret, dhSecret: dhSecret,
+                                                  transcript: transcript, mask: cell.mask), try hex("root_next", in: e))
+            XCTAssertNotEqual(try hex("root_next", in: e), unmasked)
+            // A mask of any other length is no mask.
+            for length in [0, 16, 31, 33, 64] {
+                XCTAssertNil(PairSession.padRatchet(root: root, kemSecret: kemSecret, dhSecret: dhSecret,
+                                                    transcript: transcript, mask: Data(repeating: 1, count: length)))
+            }
         }
-    }
-
-    /// transcript' = SHA-384(v2("pad-transcript") ‖ lo ‖ hi ‖ offer_id ‖ base_epoch ‖ kem_public_key
-    ///               ‖ dh_public_key ‖ kem_ciphertext ‖ dh_public_key' ‖ pad_ref)
-    private func padTranscript(_ e: [String: Any], initiator: IdentityID, responder: IdentityID, ref: PadRef) throws -> Data {
-        let (lo, hi) = initiator < responder ? (initiator, responder) : (responder, initiator)
-        return Primitives.sha384(Primitives.v2("pad-transcript"), lo.bytes, hi.bytes, try hex("offer_id", in: e),
-                                 Data.be(UInt16(try int("base_epoch", in: e))), try hex("kem_public_key", in: e),
-                                 try hex("dh_public_key", in: e), try hex("kem_ciphertext", in: e),
-                                 try hex("dh_public_key_responder", in: e), ref.encoded)
-    }
-
-    /// root' = HKDF output XOR mask.
-    private func padRoot(unmasked: Data, mask: Data) -> Data {
-        Data(zip(unmasked, mask).map { $0 ^ $1 })
     }
 }
