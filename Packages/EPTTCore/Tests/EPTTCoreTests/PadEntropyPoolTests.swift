@@ -250,6 +250,49 @@ final class PadEntropyPoolTests: XCTestCase {
         XCTAssertLessThan(p.stats.lastFraction, 0.035)
     }
 
+    /// `n ≥ 2000` and `0.02 ≤ f ≤ 0.90`, each exactly at its limit and one step outside.
+    func testHealthLimitsAreInclusive() {
+        // 204 × 160: a 51 × 40 grid, 50 × 40 = 2000 pairs. Moving the first sample of a row
+        // moves one pair.
+        func credit(movedRows: Int, clipped: Bool) -> (bits: Int, stats: PadEntropyPool.Stats) {
+            var p = pool()
+            Self.feed(&p, Self.picture(204, 160) { _, _ in 128 }, width: 204, height: 160)
+            let bits = Self.feed(&p, Self.picture(204, 160) { x, y in
+                if clipped, x == 200, y == 156 { return 250 }
+                return x == 0 && y % 4 == 0 && y / 4 < movedRows ? 129 : 128
+            }, width: 204, height: 160)
+            return (bits, p.stats)
+        }
+        let least = credit(movedRows: 40, clipped: false)
+        XCTAssertEqual(least.stats.lastPairs, 2000)
+        XCTAssertEqual(least.stats.lastFraction, 0.02)
+        XCTAssertEqual(least.bits, 1, "⌊2000 · −log2(0.98) / 32⌋")
+        XCTAssertEqual(least.stats.framesHealthy, 1)
+        let still = credit(movedRows: 39, clipped: false)
+        XCTAssertEqual(still.bits, 0)
+        XCTAssertEqual(still.stats.lastUnhealthy, .still)
+        let few = credit(movedRows: 40, clipped: true)
+        XCTAssertEqual(few.stats.lastPairs, 1999)
+        XCTAssertEqual(few.bits, 0)
+        XCTAssertEqual(few.stats.lastUnhealthy, .fewPairs)
+
+        // 640 × 480: 120 grid rows of 159 pairs. Every pair of a row moves where the row alternates.
+        func busy(rows: Int, of period: Int) -> (bits: Int, stats: PadEntropyPool.Stats) {
+            var p = pool()
+            Self.feed(&p, Self.picture { _, _ in 128 })
+            let bits = Self.feed(&p, Self.picture { x, y in (y / 4) % period < rows ? 128 + (x / 4) % 2 : 128 })
+            return (bits, p.stats)
+        }
+        let most = busy(rows: 9, of: 10)
+        XCTAssertEqual(most.stats.lastFraction, 0.9)
+        XCTAssertEqual(most.bits, 64)
+        let over = busy(rows: 19, of: 20)
+        XCTAssertEqual(over.stats.lastFraction, 0.95)
+        XCTAssertEqual(over.bits, 0)
+        XCTAssertEqual(over.stats.lastUnhealthy, .busy)
+        XCTAssertEqual(busy(rows: 7, of: 8).bits, 64)
+    }
+
     func testEligibilityLimitsAreInclusive() {
         // 24 and 232 are in; 23 and 233 are out. A difference of 4 is in; 5 is out.
         func count(_ a: UInt8, _ b: UInt8, _ a0: UInt8, _ b0: UInt8) -> Int {
@@ -446,6 +489,32 @@ final class PadEntropyPoolTests: XCTestCase {
         XCTAssertNil(p.take(1))
     }
 
+    func testAContributionIsSystemBytesXorPoolBytesOrNothing() throws {
+        var p = pool(), g = Generator(state: 17)
+        let system = Data((0 ..< 384).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 5) })
+        // Eleven outputs are 352 bytes: no contribution, and nothing is taken.
+        for _ in 0 ..< 7 + 171 * 11 { Self.shake(&p, &g, 0) }
+        XCTAssertEqual(p.stats.buffered, 352)
+        XCTAssertNil(p.contribution(system: system), "never a contribution made of system bytes alone")
+        XCTAssertEqual(p.stats.buffered, 352)
+        for _ in 0 ..< 171 * 2 { Self.shake(&p, &g, 0) }
+        XCTAssertEqual(p.stats.buffered, 416)
+        // System bytes of the wrong length: nothing is taken either.
+        for wrong in [0, 32, 383, 385] {
+            XCTAssertNil(p.contribution(system: Data(count: wrong)))
+            XCTAssertEqual(p.stats.buffered, 416)
+        }
+        var twin = p
+        let expected = try XCTUnwrap(twin.take(384))
+        let made = p.contribution(system: system)
+        XCTAssertEqual(made?.count, 384)
+        XCTAssertEqual(made, Data(zip(system, expected).map { $0 ^ $1 }))
+        XCTAssertNotEqual(made, system)
+        XCTAssertNotEqual(made, expected)
+        XCTAssertEqual(p.stats.buffered, 32)
+        XCTAssertNil(p.contribution(system: system), "and the same pool bytes are never used for a second one")
+    }
+
     func testTakeNeverReturnsTheSameBytesTwice() {
         var p = pool(), g = Generator(state: 12)
         var seen = Set<Data>()
@@ -503,6 +572,22 @@ final class PadEntropyPoolTests: XCTestCase {
         XCTAssertNotEqual(run(seed: Self.seed, callback: 78).prefix(32), base.prefix(32), "the time of the callback")
         XCTAssertNotEqual(run(seed: Self.seed, extraStillFrame: true).prefix(32), base.prefix(32), "an uncredited frame")
         XCTAssertEqual(run(seed: Self.seed, extraStillFrame: true).count, base.count, "and it earned nothing")
+
+        // Motion: each value and each timestamp, credited or not.
+        func motion(_ change: Int?) -> Data? {
+            var p = pool(), g = Generator(state: 18)
+            for i in 0 ..< 7 + 171 {
+                var v = (0 ..< 6).map { _ in g.unit() }, t = Double(i) / 100, gyro: Double? = Double(i) / 100 + 0.001
+                if i == 3, let change {
+                    if change < 6 { v[change] += 1 } else if change == 6 { t += 1 } else if change == 7 { gyro = 9 } else { gyro = nil }
+                }
+                p.mixMotion(accelerometer: (v[0], v[1], v[2]), gyroscope: (v[3], v[4], v[5]), timestamp: t, gyroscopeTimestamp: gyro)
+            }
+            return p.take(32)
+        }
+        let plain = motion(nil)
+        XCTAssertNotNil(plain)
+        for change in 0 ... 8 { XCTAssertNotEqual(motion(change), plain, "an uncredited sample's field \(change)") }
     }
 
     /// The formulas of §4, written out again with the hash directly:
@@ -544,11 +629,11 @@ final class PadEntropyPoolTests: XCTestCase {
         XCTAssertNil(p.take(1), "a wiped pool never releases from its zeroed state")
     }
 
-    func testNothingSecretIsPrintedOrReflected() {
+    func testNothingSecretIsPrintedOrReflected() throws {
         var p = pool(), g = Generator(state: 16)
         for _ in 0 ..< 7 + 171 { Self.shake(&p, &g, 0) }
         var copy = p
-        let output = copy.take(32)!
+        let output = try XCTUnwrap(copy.take(32))
         var text = "\(p) " + String(reflecting: p)
         dump(p, to: &text)
         XCTAssertEqual(Mirror(reflecting: p).children.map(\.label), ["stats"])

@@ -243,6 +243,16 @@ final class OrbitPadExchangeTests: XCTestCase {
         XCTAssertEqual(Exchange.blockDigest(cardLow: low, cardHigh: high, round: 0x0103, block: block)?.hex, "d3b9cccb23086174")
     }
 
+    func testAnAllZeroDigestIsShownAsOne() {
+        // Zero means "no digest" on the wire. (No block with such a hash is known: the rule is
+        // tested on the eight bytes themselves.)
+        XCTAssertEqual(Exchange.nonZero(Data(count: 8)), Data([0, 0, 0, 0, 0, 0, 0, 1]))
+        for other in [Data([0, 0, 0, 0, 0, 0, 0, 2]), Data([1, 0, 0, 0, 0, 0, 0, 0]), Data([0, 0, 0, 0, 0, 0, 0, 1]),
+                      Data(repeating: 0xFF, count: 8)] {
+            XCTAssertEqual(Exchange.nonZero(other), other)
+        }
+    }
+
     func testBlockDigestRefusesAnythingBut384Bytes() {
         for count in [0, 1, 383, 385, 768] {
             XCTAssertNil(Exchange.blockDigest(cardLow: Data(), cardHigh: Data(), round: 0, block: Data(count: count)))
@@ -1265,6 +1275,8 @@ final class OrbitPadSimulationTests: XCTestCase {
             with(first) { me, _, sim in
                 guard me.present, var exchange = me.exchange else { return nil }
                 let live = me.live(now), before = exchange.round
+                // Liveness lost with a contribution drawn: the round must be abandoned.
+                let mustAbandon = !live && me.lastRead != nil && me.drawn[before] != nil && before < 0xFFFF
                 if !live { me.lastRead = nil }
                 var drawnNow: Data?
                 let entropy = me.entropy
@@ -1278,6 +1290,8 @@ final class OrbitPadSimulationTests: XCTestCase {
                     if live { sim.fail("\(me.name): round moved while showing") }
                     me.tainted.insert(before)
                     sim.result.taints += 1
+                } else if mustAbandon {
+                    sim.fail("\(me.name): liveness lost and round \(before) not abandoned")
                 }
                 if !live { sim.lastProgress = sim.tick }
                 if let drawnNow {

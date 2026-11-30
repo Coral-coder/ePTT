@@ -28,6 +28,8 @@ public struct PadEntropyPool: CustomStringConvertible, CustomDebugStringConverti
     public static let creditPerOutput = 512
     /// Outputs wait in a buffer of at most this many bytes (two contributions).
     public static let bufferLimit = 768
+    /// One phone's contribution to a pad block.
+    public static let contributionLength = 384
     /// The most one camera frame is credited, whatever its statistic says.
     public static let cameraCreditLimit = 64
     /// Credit for one accelerometer-plus-gyroscope sample pair while all six axes are lively.
@@ -167,14 +169,19 @@ public struct PadEntropyPool: CustomStringConvertible, CustomDebugStringConverti
     /// and credits it 3 bits, but only while every one of the six axes shows at least 8 distinct
     /// values among its last 50 samples: a phone lying on a table, or a sensor that repeats
     /// itself, earns nothing.
+    ///
+    /// `timestamp` is the accelerometer sample's own; pass the gyroscope sample's too where the
+    /// two sensors stamp their samples separately, so that each is mixed with its timestamp.
     public mutating func mixMotion(accelerometer: (x: Double, y: Double, z: Double),
-                                   gyroscope: (x: Double, y: Double, z: Double), timestamp: TimeInterval) {
+                                   gyroscope: (x: Double, y: Double, z: Double), timestamp: TimeInterval,
+                                   gyroscopeTimestamp: TimeInterval? = nil) {
         guard !wiped else { return }
         let values = [accelerometer.x, accelerometer.y, accelerometer.z, gyroscope.x, gyroscope.y, gyroscope.z]
         mix(source: 2) { hasher in
             var bytes = Data()
             for value in values { bytes.appendBE(value.bitPattern) }
             bytes.appendBE(timestamp.bitPattern)
+            if let gyroscopeTimestamp { bytes.appendBE(gyroscopeTimestamp.bitPattern) }
             hasher.update(data: bytes)
         }
         stats.motionSamples += 1
@@ -197,7 +204,7 @@ public struct PadEntropyPool: CustomStringConvertible, CustomDebugStringConverti
     /// many are waiting: with no credit there is no contribution and the exchange waits. Bytes
     /// handed out are gone from the pool; no byte is ever returned twice.
     public mutating func take(_ count: Int) -> Data? {
-        guard !wiped, count > 0, count <= buffer.count else { return nil }
+        guard count > 0, count <= buffer.count else { return nil }
         let out = Data(buffer[0 ..< count])
         let rest = Array(buffer[count...])
         Self.wipe(&buffer)
@@ -206,6 +213,18 @@ public struct PadEntropyPool: CustomStringConvertible, CustomDebugStringConverti
         // Room again: credit that was waiting at 512 may now become an output.
         release()
         return out
+    }
+
+    /// One contribution to a pad block (§4): `S XOR E`. `S` is `system`, 384 bytes the caller
+    /// has just drawn from the system generator; `E` is the next 384 bytes released by this
+    /// pool. So a contribution is never worse than the system generator, and is more than it
+    /// exactly as far as the credit above is right.
+    ///
+    /// Nil, taking nothing, unless `system` is 384 bytes and the pool has 384 waiting: with no
+    /// credit there is no contribution, never one made of `S` alone.
+    public mutating func contribution(system: Data) -> Data? {
+        guard system.count == Self.contributionLength, let pool = take(Self.contributionLength) else { return nil }
+        return Data(zip(system, pool).map { $0 ^ $1 })
     }
 
     /// Zeroes the state, the buffered outputs and everything kept from the sensors. The pool is

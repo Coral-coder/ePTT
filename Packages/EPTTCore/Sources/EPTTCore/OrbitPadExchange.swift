@@ -426,8 +426,12 @@ public struct OrbitPadExchange: CustomStringConvertible, CustomDebugStringConver
         hasher.update(data: cardHigh)
         hasher.update(data: Data.be(round))
         hasher.update(data: block)
-        let digest = Data(hasher.finalize().prefix(digestLength))
-        return digest.contains { $0 != 0 } ? digest : Data([0, 0, 0, 0, 0, 0, 0, 1])
+        return nonZero(Data(hasher.finalize().prefix(digestLength)))
+    }
+
+    /// A digest as it is shown: an all-zero one becomes `00 00 00 00 00 00 00 01`.
+    static func nonZero(_ digest: Data) -> Data {
+        digest.contains { $0 != 0 } ? digest : Data([0, 0, 0, 0, 0, 0, 0, 1])
     }
 
     // MARK: - Frames (§5.1)
