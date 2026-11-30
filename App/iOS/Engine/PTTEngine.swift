@@ -1174,12 +1174,20 @@ final class PTTEngine {
                 case .pqAccept(let accept):
                     handleRekeyAccept(accept, from: sender)
                 default:
-                    guard let contact = self.contact(sender) else { return }
-                    noteLinkQuietly(contact.id, kind: "epoch0", "ignored \(inbound.header.type) under epoch 0: "
-                                    + "past the first exchange, only a key exchange is accepted there")
-                    // If it is them, our confirmation (or our accept) never arrived: confirm
-                    // again. If they lost their state instead, their signed offer starts us over.
-                    confirmEpoch(to: contact)
+                    if let contact = self.contact(sender) {
+                        noteLinkQuietly(contact.id, kind: "epoch0", "ignored \(inbound.header.type) under epoch 0: "
+                                        + "past the first exchange, only a key exchange is accepted there")
+                    }
+                }
+                // If it is them, our confirmation (or our accept) never arrived: confirm again,
+                // by the usual paths and straight back to where this came from. Their addresses
+                // may have changed since we last believed a HELLO of theirs, and the one that
+                // says so is the one just ignored. Replying moves nothing of ours, and only the
+                // holder of the new epoch can read it. (If they lost their state instead, their
+                // signed offer starts us over, and then there is nothing to confirm.)
+                if let contact = self.contact(sender),
+                   (channel(inbound.channel.id)?.session?.sendEpoch ?? 0) >= 1 {
+                    confirmEpoch(to: contact, alsoAt: endpoint)
                 }
                 return
             }
@@ -1436,6 +1444,9 @@ final class PTTEngine {
     private var acceptOnDisk: [IdentityID: MessageID] = [:]
     /// A contact's restart of our session is accepted at most this often, by our own clock.
     static let peerRestartInterval: TimeInterval = 600
+    /// A restart of theirs that came sooner than that, per contact (the newest only): answered
+    /// when the time is up, unless the session was started over some other way first.
+    private var restartsWaiting: [IdentityID: PQOffer] = [:]
 
     private func handleRekeyOffer(_ offer: PQOffer, from sender: SenderID) {
         guard !state.watchPrimary, kemWorks, let contact = self.contact(sender),
@@ -1469,13 +1480,26 @@ final class PTTEngine {
             guard Double(offer.timestamp) / 1000 > session.epochStarted.timeIntervalSince1970 + 30 else { return }
             // And not again and again: one restart of theirs per ten minutes of our clock (a
             // date in the future means the clock was set back since; that doesn't lock them out).
-            // Their offer is re-sent, so a genuine second restart gets through once the time is up.
+            // One that comes sooner waits here and is answered when the time is up. It can't be
+            // left to their re-sends: an offer goes out by push and relay only once, so with our
+            // app in the background nothing would bring it again.
             if let last = state.linkResets.first(where: { $0.id == contact.id })?.last {
                 let since = now.timeIntervalSince(last)
                 guard since < 0 || since > PTTEngine.peerRestartInterval else {
                     let minutes = Int(since / 60), every = Int(PTTEngine.peerRestartInterval / 60)
-                    noteLinkQuietly(contact.id, kind: "restart", "refused their restart: the last one was "
+                    noteLinkQuietly(contact.id, kind: "restart", "their restart waits: the last one was "
                                     + "\(minutes) min ago (one is accepted every \(every) min)")
+                    let isNew = restartsWaiting[contact.id]?.offerID != offer.offerID
+                    restartsWaiting[contact.id] = offer
+                    if isNew {
+                        let id = contact.id, offerID = offer.offerID
+                        queue.asyncAfter(deadline: .now() + (PTTEngine.peerRestartInterval - since + 1)) { [weak self] in
+                            // Still the one waiting: not answered since, and no newer one came.
+                            guard let self, let waiting = self.restartsWaiting[id], waiting.offerID == offerID else { return }
+                            self.restartsWaiting[id] = nil
+                            self.handleRekeyOffer(waiting, from: sender)
+                        }
+                    }
                     return
                 }
             }
@@ -1569,6 +1593,7 @@ final class PTTEngine {
         lastOfferSent[state.channels[i].id] = nil
         lagging[contact.id] = nil
         acceptOnDisk[contact.id] = nil
+        restartsWaiting[contact.id] = nil
         // One-time keys they handed the old session may be gone on their side (or never theirs):
         // fresh ones come after the new exchange.
         if let c = contactsBySender[contact.senderID] { state.contacts[c].dropOneTimeKeys() }
@@ -1633,12 +1658,15 @@ final class PTTEngine {
     /// at least 30 s after the last of `splitConfirmations` confirmations. Each condition rules
     /// out an innocent case:
     ///   - a peer that is offline sends nothing, so nothing counts against it;
-    ///   - a relayed packet can be hours old: it is no sign of where they are now;
-    ///   - a confirmation counts only when it went back on the live path their phone's packet
-    ///     had just arrived on (to old addresses or by silent push it may simply be lost);
+    ///   - a relayed packet can be hours old and one that came by silent push two minutes old:
+    ///     neither shows where they are now, so only a packet on the live path counts;
+    ///   - a confirmation counts only when it went straight back on that path (to old addresses
+    ///     or by silent push it may simply be lost);
     ///   - a watch away from its iPhone works from a copy of the session that never advances,
     ///     and is behind in good health: only what the phone app alone sends counts, a HELLO
     ///     that reports one-time keys or a rekey offer;
+    ///   - an away HELLO says their app is about to stop listening: what is sent back to it
+    ///     can't be expected to arrive;
     ///   - epoch 0 never gets here (`handleInbound`): it is keyed by the static keys alone, and
     ///     a peer that is back there says so with a signed offer.
     private func confirmOrRepair(_ contact: Contact, session: PairSession, inbound: InboundPacket,
@@ -1650,9 +1678,9 @@ final class PTTEngine {
         }
         guard epoch < session.sendEpoch else { return }
         var fromTheirPhone = false
-        if session.peerIsBehind, !relayed, epoch >= 1 {
+        if session.peerIsBehind, onLink, !relayed, epoch >= 1 {
             switch inbound.message {
-            case .hello(let hello): fromTheirPhone = hello.heldOneTimeKeys != nil
+            case .hello(let hello): fromTheirPhone = hello.heldOneTimeKeys != nil && !hello.isAway
             case .pqOffer: fromTheirPhone = true
             default: break
             }
@@ -1672,7 +1700,7 @@ final class PTTEngine {
             }
         }
         let live = confirmEpoch(to: contact)
-        if live, fromTheirPhone, onLink, var lag = lagging[contact.id] {
+        if live, fromTheirPhone, var lag = lagging[contact.id] {
             lag.confirmations += 1
             if lag.confirmations == PTTEngine.splitConfirmations { lag.confirmedEnough = now }
             lagging[contact.id] = lag
@@ -1744,14 +1772,17 @@ final class PTTEngine {
     /// A HELLO under our current epoch, by every path including a silent push and the relay.
     /// The responder of a rekey can't send under the new epoch until something sealed under it
     /// arrives from us.
+    /// `alsoAt`: where a packet of theirs under epoch 0 just came from, which is not taken as
+    /// their address (`handleInbound`); one copy goes there too, unless the link already does.
     /// True when one was sent, and on a live link (the stuck-peer repair counts those).
     @discardableResult
-    private func confirmEpoch(to contact: Contact, force: Bool = false) -> Bool {
+    private func confirmEpoch(to contact: Contact, force: Bool = false, alsoAt path: PeerPath? = nil) -> Bool {
         guard force || Date().timeIntervalSince(lastEpochConfirm[contact.id] ?? .distantPast) > 30,
               let direct = directChannel(for: contact.id),
               let packet = helloPacket(replyRequested: false, keys: direct.keys, to: contact) else { return false }
         lastEpochConfirm[contact.id] = Date()
         noteLink(contact.id, "confirming epoch \(direct.keys.epoch) to them")
+        if let path, links[contact.senderID]?.endpoint != path { send(packet, via: path) }
         return deliverConfirmation(packet, to: contact, force: force)
     }
 
@@ -2365,6 +2396,7 @@ final class PTTEngine {
         lagging[id] = nil
         offersAnswered[id] = nil
         acceptOnDisk[id] = nil
+        restartsWaiting[id] = nil
         prekeys.oneTime.revoke(id)   // the keys we issued them: nobody else may use them
         saveOneTimeKeys()
         links[sender] = nil
