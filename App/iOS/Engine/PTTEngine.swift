@@ -1927,6 +1927,13 @@ final class PTTEngine {
             save()
         }
         let resend = session.hasPendingPadOffer && session.pendingOfferBaseEpoch == session.epoch
+        if !resend, session.hasPendingPadOffer {
+            // A pad offer left over from another epoch (the session clears its offer whenever
+            // the epoch moves, so only damaged state holds one): it can never complete. Dropped,
+            // and its link cell spent, before another cell is asked for.
+            dropPadOffer(of: &session, at: i, for: id, why: "it was made from another epoch")
+            guard reconcilePad(id) else { return }
+        }
         if !resend {
             let record = padRecord(id)
             // The higher phone's minute (first mix).
