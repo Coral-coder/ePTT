@@ -453,8 +453,11 @@ final class PadRatchetTests: XCTestCase {
 
         // What a restart signature covers does not know the pad fields.
         XCTAssertEqual(padded.restartInput(channelID: p.channel), stripped.restartInput(channelID: p.channel))
-        try stripped.signRestart(by: identity, channelID: p.channel)
+        // One signature for both: they sign the same input, and CryptoKit's Ed25519 is randomized
+        // (two signatures over the same bytes differ), so the encodings below are compared with
+        // the signature held fixed.
         try padded.signRestart(by: identity, channelID: p.channel)
+        stripped.signature = padded.signature
         XCTAssertTrue(try PQOffer(decoding: padded.encoded).hasValidRestartSignature(from: identity.publicIdentity,
                                                                                        channelID: p.channel))
         var moved = padded
