@@ -15,6 +15,7 @@ jobs:
           python-version: "3.12"
       - run: pip install cryptography
       - run: python tools/reference/eptt_ref.py --check Packages/EPTTCore/Tests/EPTTCoreTests/Fixtures/vectors.json
+      - run: python tools/reference/padlink_ref.py --check Packages/EPTTCore/Tests/EPTTCoreTests/Fixtures/padlink_vectors.json
 
   core-linux:
     name: EPTTCore tests (Linux)
