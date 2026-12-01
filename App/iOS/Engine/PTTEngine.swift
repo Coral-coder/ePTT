@@ -3897,7 +3897,10 @@ final class PTTEngine {
             // run counts: it is not used either.)
             status.lost = !status.hasPad && ((record?.hasPad ?? false) || vault.isUnavailable(contact.id))
             status.established = record?.established ?? false
-            status.seeded = directChannel(for: contact.id)?.session?.isPadSeeded ?? false
+            // (Not while a pad write that the new keys wait for has failed: the engine holds the
+            // link back then, and the screen must not call it secured.)
+            status.seeded = !padUntidy.contains(contact.id)
+                && (directChannel(for: contact.id)?.session?.isPadSeeded ?? false)
             status.blocks = counts.blocks
             status.restartsLeft = counts.freshLinkCells
             status.messagesLeft = counts.freshTextCells
