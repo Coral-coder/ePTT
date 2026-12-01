@@ -19,9 +19,11 @@ final class PadVault {
     /// Contacts whose pad file is there but could not be read or decoded in this run. Such a
     /// pad is never treated as empty, never written over and never used.
     private(set) var unavailable: Set<IdentityID> = []
-    /// The install marker, or nil if the Keychain could not give or keep one. Without it no
-    /// pad is made, written or deleted in this run.
-    private let marker: Data?
+    /// The install marker, once it is known. Without it no pad is made, written or deleted.
+    private var marker: Data?
+    /// The Keychain said there is no marker yet (as opposed to not answering).
+    private var markerMissing = false
+    private let mayCreate: Bool
     private let directory: URL?
 
     private static let fileExtension = "pad"
@@ -31,40 +33,53 @@ final class PadVault {
     /// so this is a normal run and not one before the phone's first unlock. Only then is a
     /// missing install marker made (and files with another marker deleted): a run that cannot
     /// read its own keys must not decide that pads are foreign.
+    ///
+    /// On a phone that has never held a pad this makes nothing: no folder, no Keychain item.
+    /// Both come with the first pad.
     init(mayCreate: Bool) {
-        directory = PadVault.makeDirectory()
+        self.mayCreate = mayCreate
+        directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Pad", isDirectory: true)
         switch PadMarkerKeychain.load() {
         case .found(let stored): marker = stored
-        case .missing: marker = mayCreate ? PadMarkerKeychain.create() : nil
-        case .unreadable: marker = nil
+        case .missing: markerMissing = true
+        case .unreadable: break
         }
-        load(mayDelete: mayCreate)
+        load()
     }
 
-    /// Application Support/Pad, made if it is not there and marked out of backups every time
-    /// (a mark can be lost; on a folder it covers everything inside).
-    private static func makeDirectory() -> URL? {
-        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            return nil
+    /// The install marker. Made now if this install has none yet and may make one; nil if the
+    /// Keychain could not give or keep one, and then pads are unavailable for this run.
+    private func installMarker() -> Data? {
+        if marker == nil, markerMissing, mayCreate, let made = PadMarkerKeychain.create() {
+            marker = made
+            markerMissing = false
         }
-        var dir = base.appendingPathComponent("Pad", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        } catch {
-            return nil
+        return marker
+    }
+
+    /// Application Support/Pad: made if it is not there, and marked out of backups every time
+    /// (at each launch that finds it, and before each write: a mark can be lost; on a folder
+    /// it covers everything inside). False if there is no such folder afterwards.
+    private func prepareDirectory(create: Bool) -> Bool {
+        guard var dir = directory else { return false }
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            guard create, (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else {
+                return false
+            }
         }
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? dir.setResourceValues(values)
-        return dir
+        return true
     }
 
     private func url(for id: IdentityID) -> URL? {
         directory?.appendingPathComponent(id.bytes.hex + "." + PadVault.fileExtension)
     }
 
-    private func load(mayDelete: Bool) {
-        guard let directory,
+    private func load() {
+        guard prepareDirectory(create: false), let directory,
               let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         else { return }
         for file in files {
@@ -77,7 +92,9 @@ final class PadVault {
                   let raw = Data(hex: file.deletingPathExtension().lastPathComponent),
                   let id = try? IdentityID(bytes: raw) else { continue }
             // Without the marker nothing can be told about a file: unavailable, and left alone.
-            guard let marker, let data = try? Data(contentsOf: file),
+            // (An install with pad files and no marker at all gets its marker here, and the
+            // files, which cannot carry it, go below.)
+            guard let marker = installMarker(), let data = try? Data(contentsOf: file),
                   let book = try? JSONDecoder().decode(PadBook.self, from: data) else {
                 unavailable.insert(id)
                 continue
@@ -85,7 +102,7 @@ final class PadVault {
             guard book.marker == marker else {
                 // Made by another install, or copied from another phone (§6.1): deleted before
                 // any use. If it cannot be deleted it is still never used.
-                if !mayDelete || (try? FileManager.default.removeItem(at: file)) == nil { unavailable.insert(id) }
+                if !mayCreate || (try? FileManager.default.removeItem(at: file)) == nil { unavailable.insert(id) }
                 continue
             }
             books[id] = book
@@ -105,7 +122,9 @@ final class PadVault {
     /// it exists once it has been committed. Nil when pads cannot be made in this run, or the
     /// contact already has a pad file (readable or not: that file is never replaced).
     func newBook(local: IdentityID, peer: IdentityID) -> PadBook? {
-        guard let marker, directory != nil, books[peer] == nil, !unavailable.contains(peer) else { return nil }
+        guard directory != nil, books[peer] == nil, !unavailable.contains(peer), let marker = installMarker() else {
+            return nil
+        }
         return PadBook(localIsLow: PadBook.isLow(local: local, peer: peer), marker: marker)
     }
 
@@ -113,6 +132,7 @@ final class PadVault {
     /// memory. False: nothing changed here, and the caller sends nothing made with `book`.
     func commit(_ book: PadBook, for id: IdentityID) -> Bool {
         guard let marker, book.marker == marker, !unavailable.contains(id), let url = url(for: id),
+              prepareDirectory(create: true),
               let data = try? JSONEncoder().encode(book), PadVault.write(data, to: url) else { return false }
         books[id] = book
         return true

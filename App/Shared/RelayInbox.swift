@@ -567,9 +567,10 @@ enum RelayInbox {
         excludeFromBackup(url)
     }
 
-    /// The kept envelopes, oldest first.
+    /// The kept envelopes, oldest first. (With none ever kept, this touches nothing.)
     static func padEnvelopes() -> [PadEnvelope] {
-        withPadEnvelopeLock { readPadEnvelopes() }
+        guard let url = padEnvelopesURL, FileManager.default.fileExists(atPath: url.path) else { return [] }
+        return withPadEnvelopeLock { readPadEnvelopes() }
     }
 
     /// Keeps an envelope for the app. False if this message is already kept (a second copy).
@@ -587,7 +588,7 @@ enum RelayInbox {
     /// Removes the envelopes the app has dealt with, from the file as it is now: one that was
     /// added since the app read it stays.
     static func removePadEnvelopes(_ keys: Set<String>) {
-        guard !keys.isEmpty else { return }
+        guard !keys.isEmpty, let url = padEnvelopesURL, FileManager.default.fileExists(atPath: url.path) else { return }
         withPadEnvelopeLock {
             let envelopes = readPadEnvelopes()
             let left = envelopes.filter { !keys.contains($0.key) }
