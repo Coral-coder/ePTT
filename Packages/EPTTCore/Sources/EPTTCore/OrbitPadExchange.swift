@@ -18,7 +18,9 @@ import Crypto
 ///
 /// This type is the rules and nothing else. It has no clock (the caller passes `now`), no
 /// randomness (the caller's closure supplies contributions), no storage (it emits `.store` and
-/// is told the outcome with `stored(index:ok:)`) and no screen. The app drives it:
+/// is told the outcome with `stored(index:ok:)`) and no screen. `now` is seconds on one
+/// monotonic clock, the same for every call: a call that carries a time before the last frame
+/// read is taken for liveness lost, and abandons the round. The app drives it:
 ///
 ///     every 0.25 s:        show(exchange.nextFrame(now:contribution:))
 ///     every code read:     for event in exchange.receive(frame, now:) { … }

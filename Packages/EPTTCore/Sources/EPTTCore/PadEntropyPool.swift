@@ -34,7 +34,8 @@ public struct PadEntropyPool: CustomStringConvertible, CustomDebugStringConverti
     public static let cameraCreditLimit = 64
     /// Credit for one accelerometer-plus-gyroscope sample pair while all six axes are lively.
     public static let motionCredit = 3
-    /// An axis is lively while its last `motionWindow` samples show `motionDistinct` values.
+    /// An axis is lively while its last `motionWindow` samples show `motionDistinct` different
+    /// numbers.
     public static let motionWindow = 50, motionDistinct = 8
 
     /// Why a camera frame earned no credit.
@@ -53,7 +54,11 @@ public struct PadEntropyPool: CustomStringConvertible, CustomDebugStringConverti
         case busy
     }
 
-    /// Numbers for the diagnostics line of the pairing result panel. Nothing here is secret.
+    /// Numbers for the diagnostics line of the pairing result panel. None of them is, or depends
+    /// on, the pool's state or anything it released: they are counts of what the sensors
+    /// delivered and of what was taken. `lastPairs` and `lastFraction` are a statistic of one
+    /// frame's grid (together they give the number of its pairs that moved), so they do say
+    /// something about that frame: they are for the panel, not for a log kept frame by frame.
     public struct Stats: Equatable, Sendable {
         /// Camera frames mixed.
         public var framesSeen = 0
@@ -168,7 +173,8 @@ public struct PadEntropyPool: CustomStringConvertible, CustomDebugStringConverti
     /// Mixes one accelerometer-plus-gyroscope sample pair (raw, 100 Hz, while the screen is up)
     /// and credits it 3 bits, but only while every one of the six axes shows at least 8 distinct
     /// values among its last 50 samples: a phone lying on a table, or a sensor that repeats
-    /// itself, earns nothing.
+    /// itself, earns nothing. A value is a finite number: NaN and the infinities count for
+    /// nothing whatever their bit patterns, and −0 is 0.
     ///
     /// `timestamp` is the accelerometer sample's own; pass the gyroscope sample's too where the
     /// two sensors stamp their samples separately, so that each is mixed with its timestamp.
@@ -190,8 +196,9 @@ public struct PadEntropyPool: CustomStringConvertible, CustomDebugStringConverti
         for (i, value) in values.enumerated() {
             axes[i].append(value.bitPattern)
             if axes[i].count > Self.motionWindow { axes[i].removeFirst(axes[i].count - Self.motionWindow) }
-            // A value that is not a number is a broken sensor, however many patterns it has.
-            if !value.isFinite || Set(axes[i]).count < Self.motionDistinct { lively = false }
+            // A value that is not a number is a broken sensor: the sample earns nothing, and in
+            // the window it does not count towards the eight.
+            if !value.isFinite || Self.distinctNumbers(axes[i]) < Self.motionDistinct { lively = false }
         }
         guard lively else { return }
         stats.motionHealthy += 1
@@ -331,6 +338,18 @@ public struct PadEntropyPool: CustomStringConvertible, CustomDebugStringConverti
             }
         }
         return (pairs, moved)
+    }
+
+    /// How many different finite numbers these bit patterns hold. Counting the patterns
+    /// themselves would take a NaN, an infinity or −0 beside 0 for one more value, and NaNs
+    /// with different payloads for as many values as there are payloads.
+    static func distinctNumbers(_ patterns: [UInt64]) -> Int {
+        var seen = Set<UInt64>()
+        for pattern in patterns {
+            let value = Double(bitPattern: pattern)
+            if value.isFinite { seen.insert(value == 0 ? 0 : pattern) }
+        }
+        return seen.count
     }
 
     private static func wipe(_ bytes: inout [UInt8]) {
