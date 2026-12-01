@@ -2046,8 +2046,8 @@ final class PTTEngine {
             save()
             noteLink(id, "refused their restart: it came without the one-time pad (\(padRecord(id)?.refusedRestarts ?? 1) so far)")
         } else {
-            noteLinkQuietly(id, kind: "padless", "ignored their offer from epoch \(offer.baseEpoch): "
-                            + "this link takes only offers made with the one-time pad")
+            noteLinkQuietly(id, kind: "padless", "ignored their offer from epoch \(offer.baseEpoch) (we're at "
+                            + "\(session.epoch)): without the one-time pad this link takes only a rekey of a pad-seeded epoch")
         }
         return false
     }
