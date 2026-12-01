@@ -1,0 +1,828 @@
+From f9943903060935365155386357de9f71fef434d3 Mon Sep 17 00:00:00 2001
+From: Coral-coder <dsthunder@gmail.com>
+Date: Mon, 30 Nov 2026 21:46:33 +0000
+Subject: [PATCH] Add the one-time-pad screens: contact page section, compose
+ sheet, message card
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The contact page gets a "One-time pad" section below Encryption, driven by the pad status
+the engine publishes per contact. Without a pad it offers to make one, behind an explainer
+(what it gives, what it costs, how) that opens the pairing screen with the pad option on.
+With a pad it says where the link stands (pad-seeded, being secured, not enough pad, pad
+lost, pad used up), how many pad messages and link restarts are left, and how often the
+other phone was refused a restart without the pad; it sends a pad message, adds more pad
+or removes the pad after a confirmation that says what follows.
+
+The compose sheet counts UTF-8 bytes out of 63 and turns down the edit that would go past
+the limit instead of cutting it short. A text that cannot be pad-sealed is not sent and is
+never offered another way. The sheet covers itself when the app is not frontmost, because
+a sheet sits above the app's own privacy cover.
+
+Opened pad messages are a card under the Talk header, in every layout, one at a time until
+dismissed; the orb and the board give it room. It is a card in the screen and not a sheet
+so that it stays under the privacy cover. On the other tabs a line above the tab bar says
+a message is waiting and goes to Talk.
+
+"Reset secure link" asks first for a contact with an established pad, says what it costs,
+and is greyed out when no link restart is left. A contact whose pad is established but not
+yet mixed into the session reads as "Securing the link…" and loses the lock on the orb,
+since nothing goes to it until then. Nothing changes for a contact without a pad.
+
+The wording and the yes/no decisions are plain functions (PadWords) so they can be checked
+off the phone.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01T14mbkZT247ka1hVGvgytd
+---
+ App/iOS/App/AppModel.swift |  35 ++-
+ App/iOS/UI/PadViews.swift  | 594 +++++++++++++++++++++++++++++++++++++
+ App/iOS/UI/PairView.swift  |  31 +-
+ App/iOS/UI/TalkView.swift  |  17 +-
+ 4 files changed, 671 insertions(+), 6 deletions(-)
+ create mode 100644 App/iOS/UI/PadViews.swift
+
+diff --git a/App/iOS/App/AppModel.swift b/App/iOS/App/AppModel.swift
+index 40b07d5..d86c00b 100644
+--- a/App/iOS/App/AppModel.swift
++++ b/App/iOS/App/AppModel.swift
+@@ -228,7 +228,10 @@ final class AppModel: ObservableObject {
+     func isQuantumSafe(_ channel: Channel) -> Bool {
+         guard !channel.members.isEmpty else { return false }
+         return channel.members.allSatisfy { member in
+-            (snapshot.channels.first { $0.kind == .direct && $0.members == [member] }?.session?.sendEpoch ?? 0) >= 1
++            // A contact whose pad is established gets nothing until the pad is mixed into the
++            // session (docs/PADLINK.md §7.3 rule 2): until then the link is as good as not up.
++            if let pad = snapshot.pad[member], pad.established, !pad.seeded { return false }
++            return (snapshot.channels.first { $0.kind == .direct && $0.members == [member] }?.session?.sendEpoch ?? 0) >= 1
+         }
+     }
+ 
+@@ -263,6 +266,36 @@ final class AppModel: ObservableObject {
+             : "\(contact.name) reset your secure link on \(when)."
+     }
+ 
++    // MARK: - One-time pad
++
++    /// What the screens may know about a contact's pad: flags and counts, never pad bytes. A
++    /// contact the engine says nothing about has no pad.
++    func padStatus(for contact: Contact) -> PadStatus {
++        snapshot.pad[contact.id] ?? PadStatus()
++    }
++
++    /// Why a pad message can't be sent to this contact right now, in words; nil when it can.
++    /// The engine decides again when asked to send; this only greys the control out.
++    func padSendBlocked(for contact: Contact) -> String? {
++        PadWords.sendBlocked(padStatus(for: contact),
++                             linkUp: (directChannel(for: contact)?.session?.sendEpoch ?? 0) >= 1)
++    }
++
++    /// Seals `text` with the pad and sends it, or does neither: it never goes another way.
++    /// The text is handed straight to the engine and kept nowhere here.
++    func sendPadText(_ text: String, to id: IdentityID, completion: @escaping (PadSendResult) -> Void) {
++        engine.sendPadText(text, to: id, completion: completion)
++    }
++
++    /// Takes an opened pad message off the screen. It was in memory only, so it is gone.
++    func dismissPadMessage(_ id: String) {
++        engine.dismissPadMessage(id)
++    }
++
++    func removePad(with id: IdentityID) {
++        engine.removePad(with: id)
++    }
++
+     // MARK: - Actions
+ 
+     /// Handles any `nxtptt://` link (or an old `eptt://` one): a contact card or a shared push key.
+diff --git a/App/iOS/UI/PadViews.swift b/App/iOS/UI/PadViews.swift
+new file mode 100644
+index 0000000..e0be29c
+--- /dev/null
++++ b/App/iOS/UI/PadViews.swift
+@@ -0,0 +1,594 @@
++import SwiftUI
++import UIKit
++import EPTTCore
++
++// The one-time pad on screen (docs/PADLINK.md §8, §9): its section on a contact page, the sheet
++// that explains it, the sheet that writes a pad message, and the card an opened one is read on.
++// Nothing here ever holds pad bytes: the views see counts and flags (`PadStatus`), and text only
++// while it is being typed or read.
++
++// MARK: - Words and small decisions
++
++/// The wording and the yes/no decisions of the pad screens, as plain functions of what the
++/// engine publishes, so they can be checked without a phone.
++enum PadWords {
++    /// A pad message holds this many bytes of UTF-8 (§8). Bytes, not characters: "é" is 2,
++    /// most other scripts 2 or 3 a letter, an emoji 4 or more.
++    static let textLimit = 63
++
++    static func bytesLeft(_ text: String) -> Int { textLimit - text.utf8.count }
++
++    static func fits(_ text: String) -> Bool { text.utf8.count <= textLimit }
++
++    /// What the field holds after an edit: the edit if it fits, otherwise what was there
++    /// before. An edit that goes past the limit is turned down whole; nothing is ever cut
++    /// short, because a text that lost its ending says something else.
++    static func accept(_ edit: String, over current: String) -> String {
++        fits(edit) ? edit : current
++    }
++
++    /// Whether the contact page shows the pad's state (true) or the offer to make one (false).
++    /// "Lost" counts: the link is still held to the pad, and removing it is the way out.
++    static func isFlagged(_ status: PadStatus) -> Bool {
++        status.hasPad || status.lost || status.established
++    }
++
++    enum Line: Equatable {
++        /// Flagged as having a pad, but none is readable on this phone.
++        case lost
++        /// Blocks are held, but too few were confirmed to hold the link to the pad.
++        case notEnough
++        /// No fresh link cell: this phone can't restart the link.
++        case usedUp
++        case seeded
++        /// Established, and the pad isn't mixed into the session yet: nothing goes out meanwhile.
++        case securing
++    }
++
++    /// The one status line of the pad section. What stops the link comes first.
++    static func line(for status: PadStatus) -> Line {
++        if status.lost || !status.hasPad { return .lost }
++        guard status.established || status.seeded else { return .notEnough }
++        if status.established && status.restartsLeft <= 0 { return .usedUp }
++        return status.seeded ? .seeded : .securing
++    }
++
++    static func statusText(_ line: Line, madeOn: String?) -> String {
++        switch line {
++        case .lost:
++            return "The one-time pad for this link is no longer on this phone. Pair again in person, or remove the pad."
++        case .notEnough:
++            return "Not enough pad to secure the link yet. Pair again and keep the phones together until three strong ticks."
++        case .usedUp:
++            return "Pad used up for restarts. Pair again in person to refill it."
++        case .seeded, .securing:
++            return linkText(seeded: line == .seeded, madeOn: madeOn)
++        }
++    }
++
++    /// Where the link stands with the pad. Also shown under "Pad used up", which by itself
++    /// doesn't say whether the link is working.
++    static func linkText(seeded: Bool, madeOn: String?) -> String {
++        (madeOn.map { "Made on \($0). " } ?? "")
++            + (seeded ? "The link is pad-seeded." : "Securing the link with the pad…")
++    }
++
++    /// The "Link" row of the Encryption section. With an established pad nothing goes out
++    /// until the pad is mixed in (§7.3 rule 2), whatever epoch the session is at.
++    static func linkLabel(up: Bool, status: PadStatus) -> String {
++        if status.established && !status.seeded { return "Securing the link…" }
++        return up ? "Post-quantum" : "Securing the link…"
++    }
++
++    /// Why a pad message can't be sent right now, or nil when it can. `linkUp`: the
++    /// post-quantum link with the contact is carrying traffic.
++    static func sendBlocked(_ status: PadStatus, linkUp: Bool) -> String? {
++        if status.lost || !status.hasPad { return "The pad is no longer on this phone." }
++        if status.messagesLeft <= 0 { return "No pad messages left. Pair again in person to add more." }
++        if !linkUp || (status.established && !status.seeded) { return "The link is not ready yet." }
++        return nil
++    }
++
++    /// Pad-less restarts from their side that this phone turned down (§7.3 rule 1). Often the
++    /// only sign that their phone lost its pad.
++    static func refusedNote(name: String, count: Int, when: String?) -> String {
++        let asked = count == 1
++            ? "\(name)'s phone asked to restart this link without the pad" + (when.map { " on \($0)" } ?? "")
++            : "\(name)'s phone asked \(count) times to restart this link without the pad" + (when.map { ", last on \($0)" } ?? "")
++        return asked + ". That was refused. If they lost their pad, pair again in person or remove the pad."
++    }
++
++    /// What a reset by hand costs once the pad is established (§7.3 rule 5).
++    static func resetCost(_ restartsLeft: Int) -> String {
++        restartsLeft == 1 ? "This uses your last link restart."
++                          : "This uses one of your \(restartsLeft) link restarts."
++    }
++
++    /// Under a greyed-out "Reset secure link": why this phone can't restart the link.
++    static func resetBlocked(_ status: PadStatus) -> String? {
++        guard status.established, status.restartsLeft <= 0 else { return nil }
++        return status.lost || !status.hasPad
++            ? "The pad for this link is no longer on this phone, so it can't restart the link."
++            : "Pad used up. Pair again in person to refill it."
++    }
++
++    /// What became of a pad message, in words. It is never offered another way.
++    static func outcome(_ result: PadSendResult, name: String) -> String {
++        switch result {
++        case .sent: return "Sent to \(name), sealed with the pad."
++        case .tooLong: return "Too long: a pad message holds \(textLimit) bytes. Nothing was sent."
++        case .empty: return "There is nothing to send."
++        case .noCells: return "No pad messages left, so nothing was sent. Pair again in person to add more."
++        case .linkNotReady: return "The link is not ready yet, so nothing was sent."
++        case .noRoute: return "No way to reach \(name) right now. Nothing was sent."
++        case .failed: return "The pad could not be saved, so nothing was sent."
++        }
++    }
++
++    static let conditions = "A pad message is a short text (up to 63 bytes) sealed with this pad: reading it takes a copy of the pad, not computing power, provided nobody else saw either screen during the exchange and both phones stay uncompromised. Voice is not sent with the pad: it uses NXTPTT's normal encryption, with keys that were also mixed with pad bytes. If either phone loses its pad, this link stops until you pair again in person or remove the pad."
++}
++
++// MARK: - Contact page
++
++/// What the pad section of a contact page is presenting. Kept by the page, not by the
++/// section's rows: the rows come and go as the pad does (the first block stored during a
++/// pairing swaps "Add a one-time pad…" for the status rows), and a sheet hung on a row would
++/// go with it.
++struct PadPageState {
++    var explaining = false
++    /// "Continue" was tapped on the explainer: open the pairing screen once the sheet is gone.
++    var pairAfterExplainer = false
++    var pairing = false
++    var composing = false
++    var confirmingRemoval = false
++}
++
++/// The "One-time pad" section of a contact page: whether this phone holds a pad for the link,
++/// what is left of it, and what can be done about it.
++struct PadSection: View {
++    @EnvironmentObject private var model: AppModel
++    let contact: Contact
++    @Binding var page: PadPageState
++
++    var body: some View {
++        let status = model.padStatus(for: contact)
++        if PadWords.isFlagged(status) {
++            heldSection(status)
++        } else {
++            emptySection(status)
++        }
++    }
++
++    private func emptySection(_ status: PadStatus) -> some View {
++        Section {
++            Button {
++                page.explaining = true
++            } label: {
++                Label("Add a one-time pad…", systemImage: "key")
++            }
++            if status.peerHoldsPad {
++                Text("Their phone still holds a one-time pad for this link. Pair again in person, or ask them to remove it.")
++                    .font(NX.body(13))
++                    .foregroundStyle(.orange)
++            }
++        } header: {
++            SectionCaption(text: "One-time pad")
++        } footer: {
++            Text("Optional, and made in person: the two phones make random bytes together and pass them from screen to camera.")
++                .font(NX.body(13))
++        }
++        .nxRows()
++    }
++
++    private func heldSection(_ status: PadStatus) -> some View {
++        let line = PadWords.line(for: status)
++        let made = status.made.map { $0.formatted(.dateTime.day().month(.wide).year()) }
++        let refusedOn = status.refusedAt.map { $0.formatted(.dateTime.day().month(.abbreviated).hour().minute()) }
++        let blocked = model.padSendBlocked(for: contact)
++        return Section {
++            Text(PadWords.statusText(line, madeOn: made))
++                .font(NX.body(15))
++                .foregroundStyle(line == .seeded || line == .securing ? NX.text : Color.orange)
++            if line == .usedUp {
++                Text(PadWords.linkText(seeded: status.seeded, madeOn: made))
++                    .font(NX.body(13))
++                    .foregroundStyle(NX.textDim)
++            }
++            if status.hasPad {
++                LabeledContent("Pad messages you can send", value: "\(status.messagesLeft)")
++                LabeledContent("Link restarts left", value: "\(status.restartsLeft)")
++            }
++            if status.refusedRestarts > 0 {
++                Text(PadWords.refusedNote(name: contact.name, count: status.refusedRestarts, when: refusedOn))
++                    .font(NX.body(13))
++                    .foregroundStyle(.orange)
++            }
++            if status.hasPad {
++                Button {
++                    page.composing = true
++                } label: {
++                    Label("Send a one-time-pad message…", systemImage: "envelope")
++                }
++                .disabled(blocked != nil)
++                if let blocked {
++                    Text(blocked).font(NX.body(13)).foregroundStyle(NX.textDim)
++                }
++            }
++            Button {
++                page.pairing = true
++            } label: {
++                Label(status.hasPad ? "Add more pad…" : "Pair again to make a new pad…", systemImage: "plus.circle")
++            }
++            Button(role: .destructive) {
++                page.confirmingRemoval = true
++            } label: {
++                Label("Remove one-time pad…", systemImage: "trash")
++            }
++        } header: {
++            SectionCaption(text: "One-time pad")
++        } footer: {
++            Text(PadWords.conditions).font(NX.body(13))
++        }
++        .nxRows()
++    }
++}
++
++/// The sheets and the confirmation behind `PadSection`, hung on the page itself.
++struct PadPresentations: ViewModifier {
++    @EnvironmentObject private var model: AppModel
++    let contact: Contact
++    @Binding var page: PadPageState
++
++    func body(content: Content) -> some View {
++        content
++            .sheet(isPresented: $page.explaining, onDismiss: {
++                // The pairing screen opens only after the explainer has left the screen: two
++                // presentations at once and the second is dropped.
++                guard page.pairAfterExplainer else { return }
++                page.pairAfterExplainer = false
++                page.pairing = true
++            }) {
++                PadExplainerView(name: contact.name) {
++                    page.pairAfterExplainer = true
++                    page.explaining = false
++                }
++            }
++            .sheet(isPresented: $page.composing) { PadComposeView(contact: contact) }
++            .fullScreenCover(isPresented: $page.pairing) { FacePairView(makePad: true) }
++            .confirmationDialog("Remove the one-time pad with \(contact.name)?", isPresented: $page.confirmingRemoval,
++                                titleVisibility: .visible) {
++                Button("Remove one-time pad", role: .destructive) { model.removePad(with: contact.id) }
++            } message: {
++                Text("Pad messages can no longer be sent or read on this phone. The link goes back to NXTPTT's normal key exchange once \(contact.name) removes theirs too; until then their phone refuses to restart the link.")
++            }
++    }
++}
++
++// MARK: - Explainer
++
++/// Shown before the first pad is made: what it gives, what it costs, how. The same three
++/// points the pairing screen makes (§9), so nobody ends up with a pad they didn't choose.
++struct PadExplainerView: View {
++    @Environment(\.dismiss) private var dismiss
++    let name: String
++    let onContinue: () -> Void
++
++    var body: some View {
++        ZStack {
++            GridBackground(horizon: 0.94, energy: 0.6, moving: false)
++            ScrollView {
++                VStack(alignment: .leading, spacing: 16) {
++                    ScreenTitle(text: "One-time pad")
++                    Text("Random bytes that your phone and \(name)'s make together and pass to each other, screen to camera, while you are side by side.")
++                        .font(NX.body(15))
++                        .foregroundStyle(NX.textDim)
++                        .fixedSize(horizontal: false, vertical: true)
++                    point("What it gives",
++                          "Short messages (up to 63 bytes) that need the pad to read. And voice keys that no longer rest on public-key maths, because pad bytes are mixed into them. Voice itself is not sent with the pad.")
++                    point("What it costs",
++                          "If either phone loses its pad (the app reinstalled, the phone restored or replaced), this link stops until you pair again in person or remove the pad. And the pad is only as private as the exchange: nobody else, and no camera, may see either screen while it is made.")
++                    point("How",
++                          "You both switch on “Also make a one-time pad”, hold the phones screen to screen, and keep them together after they pair: about half a minute, until three strong ticks. That makes four pad messages and four link restarts for each of you.")
++                    Button("CONTINUE") { onContinue() }
++                        .buttonStyle(NXButtonStyle(kind: .gel))
++                        .padding(.top, 6)
++                    Button("NOT NOW") { dismiss() }
++                        .buttonStyle(NXButtonStyle(kind: .glass))
++                }
++                .padding(.horizontal, 22)
++                .padding(.top, 24)
++                .padding(.bottom, 30)
++            }
++        }
++        .preferredColorScheme(.dark)
++    }
++
++    private func point(_ title: String, _ text: String) -> some View {
++        VStack(alignment: .leading, spacing: 6) {
++            SectionCaption(text: title)
++            Text(text)
++                .font(NX.body(15))
++                .foregroundStyle(NX.text)
++                .fixedSize(horizontal: false, vertical: true)
++        }
++        .padding(.horizontal, 14)
++        .padding(.vertical, 12)
++        .frame(maxWidth: .infinity, alignment: .leading)
++        .glass(cornerRadius: 16, glow: 0.08)
++    }
++}
++
++// MARK: - Writing a pad message
++
++/// Writes one pad message: a field that will not take more than 63 bytes, what is left, and
++/// what became of it. The text lives in this view only, until Send hands it to the engine.
++struct PadComposeView: View {
++    @EnvironmentObject private var model: AppModel
++    @Environment(\.dismiss) private var dismiss
++    let contact: Contact
++    @State private var text = ""
++    /// The last text that fit: what the field goes back to when an edit doesn't.
++    @State private var accepted = ""
++    /// The last edit was turned down for length.
++    @State private var refused = false
++    @State private var sending = false
++    @State private var outcome: PadSendResult?
++    @FocusState private var focused: Bool
++
++    var body: some View {
++        let status = model.padStatus(for: contact)
++        let blocked = model.padSendBlocked(for: contact)
++        let left = PadWords.bytesLeft(text)
++        let canSend = !text.isEmpty && left >= 0 && !sending && blocked == nil
++        NavigationStack {
++            ZStack {
++                GridBackground(horizon: 0.94, energy: 0.6, moving: false)
++                ScrollView {
++                    VStack(alignment: .leading, spacing: 14) {
++                        TextField("Message for \(contact.name)", text: $text, axis: .vertical)
++                            .lineLimit(1...4)
++                            .font(NX.body(17))
++                            .foregroundStyle(NX.text)
++                            .padding(12)
++                            .glass(cornerRadius: 14, glow: 0.1)
++                            .focused($focused)
++                            // Less of the message for the keyboard to learn and keep.
++                            .autocorrectionDisabled()
++                            .onChange(of: text) { _, edit in
++                                let kept = PadWords.accept(edit, over: accepted)
++                                if kept != edit {
++                                    // Past the limit: back to what fit.
++                                    text = kept
++                                    refused = true
++                                } else if edit != accepted {
++                                    accepted = edit
++                                    refused = false
++                                    outcome = nil
++                                }
++                            }
++                        HStack(alignment: .firstTextBaseline) {
++                            Text("\(max(0, left)) of \(PadWords.textLimit) bytes left")
++                                .foregroundStyle(left > 0 ? NX.textDim : Color.orange)
++                                .monospacedDigit()
++                            Spacer(minLength: 8)
++                            Text("Pad messages left: \(status.messagesLeft)")
++                                .foregroundStyle(NX.textDim)
++                        }
++                        .font(NX.body(13))
++                        if refused {
++                            Text("That doesn't fit, so it wasn't added. Plain letters take one byte each; accents, other scripts and emoji take more.")
++                                .font(NX.body(13))
++                                .foregroundStyle(.orange)
++                                .fixedSize(horizontal: false, vertical: true)
++                        }
++                        Text("Read only with this pad. Not sent if it can't be sealed.")
++                            .font(NX.body(13))
++                            .foregroundStyle(NX.textMuted)
++                        if let outcome {
++                            Text(PadWords.outcome(outcome, name: contact.name))
++                                .font(NX.body(15, .medium))
++                                .foregroundStyle(outcome == .sent ? NX.cyan : Color.orange)
++                                .fixedSize(horizontal: false, vertical: true)
++                        } else if let blocked {
++                            Text(blocked)
++                                .font(NX.body(15, .medium))
++                                .foregroundStyle(.orange)
++                                .fixedSize(horizontal: false, vertical: true)
++                        }
++                        Button("SEND") { send() }
++                            .buttonStyle(NXButtonStyle(kind: .gel))
++                            .disabled(!canSend)
++                            .opacity(canSend ? 1 : 0.5)
++                            .padding(.top, 4)
++                    }
++                    .padding(.horizontal, 22)
++                    .padding(.top, 16)
++                    .padding(.bottom, 30)
++                }
++            }
++            .navigationTitle("One-time-pad message")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) {
++                    Button(outcome == .sent && text.isEmpty ? "Done" : "Cancel") { dismiss() }
++                }
++            }
++        }
++        .preferredColorScheme(.dark)
++        .modifier(CoveredWhenAway())
++        .onAppear { focused = true }
++    }
++
++    private func send() {
++        sending = true
++        outcome = nil
++        model.sendPadText(text, to: contact.id) { result in
++            sending = false
++            outcome = result
++            // Sent: the field empties for the next one. Anything else: the words stay, so they
++            // can be sent again once what stopped them is out of the way (as a new message).
++            if result == .sent {
++                accepted = ""
++                text = ""
++            }
++        }
++    }
++}
++
++/// A sheet sits above the cover the app draws over itself when it isn't frontmost
++/// (PrivacyCover.swift), so a sheet with pad text on it brings its own: what is typed here
++/// must not end up in the app-switcher picture iOS keeps on disk, or in a screen recording.
++struct CoveredWhenAway: ViewModifier {
++    @StateObject private var capture = ScreenCaptureWatcher()
++    @State private var away = false
++
++    func body(content: Content) -> some View {
++        content
++            .overlay {
++                if away || capture.isCaptured { PrivacyCover().transition(.identity) }
++            }
++            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
++                away = true
++            }
++            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
++                away = false
++            }
++    }
++}
++
++// MARK: - Reading pad messages
++
++/// Opened pad messages, on the Talk screen under the header, one at a time until each is
++/// dismissed. A card in the screen and not a sheet: the screen is under the app's privacy
++/// cover, a sheet would be above it. The text exists in memory only (§6.4) and is gone for
++/// good once dismissed: the pad that opened it was spent on it.
++struct PadMessageCard: View {
++    @EnvironmentObject private var model: AppModel
++    /// Which message is showing when there are several.
++    @State private var index = 0
++
++    var body: some View {
++        let messages = model.snapshot.padMessages
++        if !messages.isEmpty {
++            let shown = min(index, messages.count - 1)
++            let message = messages[shown]
++            VStack(alignment: .leading, spacing: 8) {
++                HStack(spacing: 10) {
++                    Image(systemName: message.text == nil ? "envelope.badge" : "envelope.fill")
++                        .foregroundStyle(message.text == nil ? Color.orange : NX.frost)
++                        .accessibilityHidden(true)
++                    VStack(alignment: .leading, spacing: 1) {
++                        // Only a text whose pad tag verified carries the label (§8).
++                        Text(message.text == nil ? "NOT OPENED" : "ONE-TIME PAD")
++                            .font(NX.label(12, .bold))
++                            .tracking(1.5)
++                            .foregroundStyle(NX.text)
++                        Text(message.text == nil ? message.name : "\(message.name) · sent \(Self.time(message.sent))")
++                            .font(NX.body(12))
++                            .foregroundStyle(NX.textDim)
++                            .lineLimit(1)
++                    }
++                    Spacer(minLength: 0)
++                    Button {
++                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
++                        model.dismissPadMessage(message.id)
++                    } label: {
++                        Text("DISMISS").font(NX.label(12, .bold)).tracking(1.2)
++                            .foregroundStyle(NX.ink)
++                            .padding(.horizontal, 12)
++                            .padding(.vertical, 7)
++                            .background(Capsule().fill(NX.frost))
++                    }
++                    .buttonStyle(.plain)
++                    .accessibilityHint("Removes this message for good")
++                }
++                if let text = message.text {
++                    Text(verbatim: text)
++                        .font(NX.body(16, .medium))
++                        .foregroundStyle(NX.text)
++                        .fixedSize(horizontal: false, vertical: true)
++                } else {
++                    Text("A one-time-pad message from \(message.name) could not be opened.")
++                        .font(NX.body(14))
++                        .foregroundStyle(.orange)
++                        .fixedSize(horizontal: false, vertical: true)
++                }
++                if messages.count > 1 {
++                    HStack(spacing: 14) {
++                        Button {
++                            index = max(0, shown - 1)
++                        } label: {
++                            Image(systemName: "chevron.left").frame(minWidth: 44, minHeight: 30)
++                        }
++                        .disabled(shown == 0)
++                        .accessibilityLabel("Earlier message")
++                        Text("\(shown + 1) of \(messages.count)")
++                            .font(NX.body(12))
++                            .monospacedDigit()
++                        Button {
++                            index = min(messages.count - 1, shown + 1)
++                        } label: {
++                            Image(systemName: "chevron.right").frame(minWidth: 44, minHeight: 30)
++                        }
++                        .disabled(shown == messages.count - 1)
++                        .accessibilityLabel("Later message")
++                        Spacer(minLength: 0)
++                    }
++                    .buttonStyle(.plain)
++                    .foregroundStyle(NX.frost)
++                }
++            }
++            .padding(.horizontal, 14)
++            .padding(.vertical, 10)
++            .frame(maxWidth: .infinity, alignment: .leading)
++            .glass(cornerRadius: 18, glow: 0.25, strong: true)
++        }
++    }
++
++    /// "14:02" today, "12 Mar, 14:02" otherwise.
++    static func time(_ date: Date) -> String {
++        Calendar.current.isDateInToday(date)
++            ? date.formatted(date: .omitted, time: .shortened)
++            : date.formatted(.dateTime.day().month(.abbreviated).hour().minute())
++    }
++}
++
++/// On every tab but Talk, just above the tab bar: an opened pad message is waiting on the
++/// Talk screen. Tapping goes there. It names the sender and nothing of the text.
++struct PadMessagePointer: View {
++    @EnvironmentObject private var model: AppModel
++
++    var body: some View {
++        let messages = model.snapshot.padMessages
++        if model.tab != .talk, let first = messages.first {
++            Button {
++                model.tab = .talk
++            } label: {
++                HStack(spacing: 10) {
++                    Image(systemName: "envelope.fill").foregroundStyle(NX.frost)
++                    Text(messages.count == 1 ? "One-time-pad message from \(first.name)"
++                                             : "\(messages.count) one-time-pad messages")
++                        .font(NX.body(14, .semibold))
++                        .foregroundStyle(NX.text)
++                        .lineLimit(1)
++                    Spacer(minLength: 0)
++                    Text("READ").font(NX.label(12, .bold)).tracking(1.2)
++                        .foregroundStyle(NX.ink)
++                        .padding(.horizontal, 12)
++                        .padding(.vertical, 7)
++                        .background(Capsule().fill(NX.frost))
++                }
++                .padding(.horizontal, 14)
++                .padding(.vertical, 8)
++                // Over a list (the other tabs scroll under it), so glass on frosted material,
++                // as the tab bar below it.
++                .glass(cornerRadius: 18, glow: 0.2, strong: true)
++                .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(.ultraThinMaterial))
++            }
++            .buttonStyle(.plain)
++            .padding(.horizontal, 14)
++            .padding(.bottom, 6)
++            .accessibilityHint("Opens the Talk screen, where it can be read")
++        }
++    }
++}
+diff --git a/App/iOS/UI/PairView.swift b/App/iOS/UI/PairView.swift
+index c5ebc4a..733a481 100644
+--- a/App/iOS/UI/PairView.swift
++++ b/App/iOS/UI/PairView.swift
+@@ -207,6 +207,9 @@ struct ContactDetailView: View {
+     @State private var showDiagnostics = false
+     @State private var confirmingBlock = false
+     @State private var confirmingReport = false
++    @State private var confirmingReset = false
++    /// What the one-time-pad section is presenting (PadViews.swift).
++    @State private var padPage = PadPageState()
+ 
+     var body: some View {
+         Form {
+@@ -234,7 +237,8 @@ struct ContactDetailView: View {
+             .nxRows()
+             Section {
+                 let session = model.directChannel(for: contact)?.session
+-                LabeledContent("Link", value: (session?.sendEpoch ?? 0) >= 1 ? "Post-quantum" : "Securing the link…")
++                LabeledContent("Link", value: PadWords.linkLabel(up: (session?.sendEpoch ?? 0) >= 1,
++                                                                 status: model.padStatus(for: contact)))
+                 if let session, session.isQuantumSafe {
+                     LabeledContent("Key exchange", value: "ML-KEM-1024 + X25519")
+                     LabeledContent("Session key", value: "#\(session.epoch) · \(session.epochStarted.formatted(.relative(presentation: .named)))")
+@@ -251,6 +255,7 @@ struct ContactDetailView: View {
+                     .font(NX.body(13))
+             }
+             .nxRows()
++            PadSection(contact: contact, page: $padPage)
+             Section {
+                 Button {
+                     if let channel = model.directChannel(for: contact) {
+@@ -297,9 +302,25 @@ struct ContactDetailView: View {
+                                 .joined(separator: "\n")
+                         } label: { Label("Copy link details", systemImage: "doc.on.doc") }
+                     }
+-                    Button(role: .destructive) { model.engine.resetLink(with: contact.id) } label: {
++                    let pad = model.padStatus(for: contact)
++                    if pad.hasPad {
++                        LabeledContent("Pad blocks held", value: "\(pad.blocks)")
++                    }
++                    // With an established pad a restart costs pad, so it is asked about first,
++                    // and a phone with none left can't restart at all (docs/PADLINK.md §7.3).
++                    Button(role: .destructive) {
++                        if pad.established {
++                            confirmingReset = true
++                        } else {
++                            model.engine.resetLink(with: contact.id)
++                        }
++                    } label: {
+                         Label("Reset secure link", systemImage: "arrow.triangle.2.circlepath")
+                     }
++                    .disabled(PadWords.resetBlocked(pad) != nil)
++                    if let why = PadWords.resetBlocked(pad) {
++                        Text(why).font(NX.body(13)).foregroundStyle(NX.textDim)
++                    }
+                 } header: {
+                     SectionCaption(text: "Link details")
+                 }
+@@ -367,6 +388,12 @@ struct ContactDetailView: View {
+         } message: {
+             Text("Reporting blocks \(contact.name) and opens an email to \(SupportLinks.email) with their safety number. Describe what happened in your own words: the app keeps no record of it.")
+         }
++        .confirmationDialog("Reset the secure link with \(contact.name)?", isPresented: $confirmingReset, titleVisibility: .visible) {
++            Button("Reset secure link", role: .destructive) { model.engine.resetLink(with: contact.id) }
++        } message: {
++            Text(PadWords.resetCost(model.padStatus(for: contact).restartsLeft))
++        }
++        .modifier(PadPresentations(contact: contact, page: $padPage))
+     }
+ 
+     private func block() {
+diff --git a/App/iOS/UI/TalkView.swift b/App/iOS/UI/TalkView.swift
+index 808079e..4fbfb1b 100644
+--- a/App/iOS/UI/TalkView.swift
++++ b/App/iOS/UI/TalkView.swift
+@@ -15,7 +15,11 @@ struct RootView: View {
+             }
+         }
+         .safeAreaInset(edge: .bottom, spacing: 0) {
+-            NeonTabBar(selection: $model.tab)
++            VStack(spacing: 0) {
++                // An opened pad message is read on the Talk screen; elsewhere, this says so.
++                PadMessagePointer()
++                NeonTabBar(selection: $model.tab)
++            }
+         }
+         .overlay(alignment: .top) { BannerView() }
+         .alert(model.linkPrompt?.title ?? "", isPresented: Binding(
+@@ -161,12 +165,18 @@ struct TalkView: View {
+         }
+     }
+ 
++    /// Height the layouts give up while a pad message card is showing, so the card doesn't push
++    /// the bottom row under the tab bar. Zero whenever there is none.
++    private var padRoom: CGFloat { model.snapshot.padMessages.isEmpty ? 0 : 110 }
++
+     var body: some View {
+         GeometryReader { geo in
+             ZStack {
+                 GridBackground(horizon: 0.64, energy: energy)
+                 VStack(spacing: 16) {
+                     header
++                    // Opened pad messages stay here, in every layout, until dismissed.
++                    PadMessageCard()
+                     switch layout {
+                     case .classic: classicLayout(geo)
+                     case .strip: stripLayout(geo)
+@@ -241,7 +251,8 @@ struct TalkView: View {
+     private func boardLayout(_ geo: GeometryProxy) -> some View {
+         WatchHandoffBar()
+         QuietBar()
+-        TalkBoard(rows: max(2, Int((geo.size.height - 240) / 122)))
++        // (Only while idle: dropping a row would take a tile from under a finger holding it.)
++        TalkBoard(rows: max(2, Int((geo.size.height - 240 - (talk == .idle ? padRoom : 0)) / 122)))
+         Spacer(minLength: 0)
+         replayRow
+     }
+@@ -383,7 +394,7 @@ struct TalkView: View {
+     // MARK: Orb
+ 
+     private func orb(diameter: CGFloat) -> some View {
+-        TalkOrb(mode: orbMode, diameter: diameter, pressed: pressed,
++        TalkOrb(mode: orbMode, diameter: padRoom > 0 ? max(130, diameter - padRoom) : diameter, pressed: pressed,
+                 quantumSafe: (orbTarget.flatMap { id in model.snapshot.channels.first { $0.id == id } } ?? model.selectedChannel)
+                     .map(model.isQuantumSafe) ?? false)
+             .contentShape(Circle())
+-- 
+2.43.0
+

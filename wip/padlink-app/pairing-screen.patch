@@ -1,0 +1,1718 @@
+From 12bddb57911064ad31b692b28bbc8a547c32b865 Mon Sep 17 00:00:00 2001
+From: Coral-coder <dsthunder@gmail.com>
+Date: Mon, 30 Nov 2026 22:24:02 +0000
+Subject: [PATCH 1/2] Pairing screen: make a one-time pad after the handshake,
+ if both people ask
+
+The pairing screen gains "Also make a one-time pad" (PADLINK.md sections 4, 5 and 9). It is
+off unless the person came from the contact page to make one, it is explained the first time
+it is switched on, and it can be changed only before the other phone is seen. Without it the
+screen does what it did before.
+
+With it on, the phones stay together after the pairing buzz. The session asks the engine where
+the contact's pad file stands and runs the core's optical exchange: a timer of its own shows
+one frame every 0.25 s, drawn for that slot and never cached; pad frames read by the camera
+are told apart before anything else and go to the exchange, never to the handshake; blocks go
+to the engine to be written, and their digests are shown only after the write succeeded. The
+engine is the only code that touches a pad file.
+
+The entropy pool takes every camera frame before the reader drops any as busy, and the motion
+sensors at 100 Hz. A contribution is system randomness XOR pool output, and a round waits
+when the pool has nothing ready.
+
+Nothing but a STATUS without digests is shown when the other phone is out of sight, the
+screen is recorded or mirrored, a screenshot is taken or the app stops being active; the
+picture is taken off the screen at once in those cases. A card frame from a phone that had
+shown pad frames means it started over, and so do we.
+
+Cues: one light tick per block, three strong ticks at four blocks with two link blocks, an
+error buzz for a stalled pool or a recorded screen; sounds on a device without a Taptic
+Engine, and VoiceOver announcements. Under the safety code the screen says how many blocks
+were made and what they are enough for, or why none were, with the pool's numbers in one
+small line so that they can be read off real phones.
+
+PadPairingPhase.swift holds the rules without UIKit and is the only file that calls the
+core's exchange and pool; it was compiled as it is on Linux against the real core and run,
+two against each other.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01T14mbkZT247ka1hVGvgytd
+---
+ App/iOS/UI/OrbitPairView.swift     | 540 +++++++++++++++++++++++++++-
+ App/iOS/UI/PadPairingPhase.swift   | 556 +++++++++++++++++++++++++++++
+ App/iOS/UI/PadPairingSupport.swift | 121 +++++++
+ App/iOS/UI/PadPairingViews.swift   | 129 +++++++
+ project.yml                        |   1 +
+ 5 files changed, 1329 insertions(+), 18 deletions(-)
+ create mode 100644 App/iOS/UI/PadPairingPhase.swift
+ create mode 100644 App/iOS/UI/PadPairingSupport.swift
+ create mode 100644 App/iOS/UI/PadPairingViews.swift
+
+diff --git a/App/iOS/UI/OrbitPairView.swift b/App/iOS/UI/OrbitPairView.swift
+index 32e3756..d29d583 100644
+--- a/App/iOS/UI/OrbitPairView.swift
++++ b/App/iOS/UI/OrbitPairView.swift
+@@ -5,14 +5,44 @@ import EPTTCore
+ /// Face-to-face pairing with Orbit codes (PROTOCOL.md §12): both phones show a cycle of round
+ /// codes, screen to screen, and read the other's with the front camera. Our own code, format and
+ /// reader (`OrbitCode`); no system scanner.
++///
++/// If both people switch on "Also make a one-time pad" before raising the phones, the phones
++/// stay together after pairing and make pad blocks over the same channel (PADLINK.md §5).
+ struct FacePairView: View {
+-    /// Invite whoever we pair with to this talk group.
++    /// Invite whoever we pair with to this talk group. A pad made on the way belongs to the two
++    /// phones, not to the group.
+     var group: Channel?
++    /// Open with "Also make a one-time pad" already on: whoever sent the person here explained it.
++    var makePad: Bool
+     @EnvironmentObject private var model: AppModel
+     @Environment(\.dismiss) private var dismiss
+     @StateObject private var pairing = OrbitPairingSession()
+     @State private var savedBrightness: CGFloat?
+     @State private var cameraDenied = CameraAccessNotice.isDenied
++    @State private var explainingPad = false
++    /// The pad was explained on this phone once; after that the option switches on at a tap.
++    @AppStorage("padExplained") private var padExplained = false
++
++    init(group: Channel? = nil, makePad: Bool = false) {
++        self.group = group
++        self.makePad = makePad
++    }
++
++    /// The option's switch. The first time it goes on, the explainer comes first.
++    private var padOption: Binding<Bool> {
++        Binding(get: { pairing.padOption }, set: { on in
++            if on, !padExplained {
++                explainingPad = true
++            } else {
++                pairing.setPadOption(on)
++            }
++        })
++    }
++
++    /// The engine holds an established pad for whoever we just paired with.
++    private var padEstablished: Bool {
++        pairing.peerID.flatMap { model.snapshot.pad[$0]?.established } ?? false
++    }
+ 
+     var body: some View {
+         ZStack {
+@@ -43,15 +73,35 @@ struct FacePairView: View {
+                         OrbitDisplay(pairing: pairing, diameter: min(geo.size.width - 12, geo.size.height))
+                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                     }
+-                    OrbitStepsPanel(pairing: pairing, groupName: group?.name) { dismiss() }
++                    OrbitStepsPanel(pairing: pairing, groupName: group?.name, padOption: padOption,
++                                    padEstablished: padEstablished) { dismiss() }
+                         .padding(.horizontal, 18)
+                         .padding(.bottom, 10)
+                 }
+             }
+         }
+         .preferredColorScheme(.dark)
++        .sheet(isPresented: $explainingPad) {
++            PadPairingExplainer(turnOn: {
++                padExplained = true
++                explainingPad = false
++                pairing.setPadOption(true)
++            }, notNow: { explainingPad = false })
++        }
+         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+             cameraDenied = CameraAccessNotice.isDenied   // the system's own prompt was just answered
++            pairing.appBecameActive()
++        }
++        // A pad frame must never be on a screen that is being recorded, photographed or left in
++        // the app switcher (PADLINK.md §5.1). None of these does anything without a pad phase.
++        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
++            pairing.appResignedActive()
++        }
++        .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in
++            pairing.screenshotTaken()
++        }
++        .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
++            pairing.screenCaptureChanged()
+         }
+         .onAppear {
+             guard !cameraDenied else { return }
+@@ -59,6 +109,22 @@ struct FacePairView: View {
+             savedBrightness = UIScreen.main.brightness
+             UIScreen.main.brightness = 0.8
+             let groupID = group?.id
++            // The engine alone reads and writes pad files; the screen hands blocks to it.
++            let engine = model.engine
++            pairing.padEngine = PadPairingEngine(
++                begin: { peer, completion in engine.padBegin(with: peer, completion: completion) },
++                store: { index, block, peer, completion in
++                    engine.padStore(block: index, bytes: block, with: peer, completion: completion)
++                },
++                markSendUsable: { index, peer in engine.padMarkSendUsable(block: index, with: peer) },
++                markDead: { index, peer in engine.padMarkDead(block: index, with: peer) },
++                drop: { floor, peer in engine.padDrop(below: floor, with: peer) },
++                ended: { peer in engine.padExchangeEnded(with: peer) })
++            pairing.screenCaptureChanged()
++            if makePad {
++                padExplained = true
++                pairing.setPadOption(true)
++            }
+             // Add them as soon as their signed card is read, so pairing isn't lost if the other
+             // phone closes before this one sees its confirmation. Group invites wait for that.
+             pairing.onGotCard = { card in model.engine.addFacePaired(card) }
+@@ -72,6 +138,7 @@ struct FacePairView: View {
+             }
+         }
+         .onDisappear {
++            pairing.close()
+             if let savedBrightness { UIScreen.main.brightness = savedBrightness }
+             UIApplication.shared.isIdleTimerDisabled = false
+         }
+@@ -82,6 +149,9 @@ struct FacePairView: View {
+ /// `frameSeconds` while the whole code turns smoothly (18°/s: about a pixel of blur per camera
+ /// exposure, which the reader shrugs off). A satellite circles the ring and an arc fills with
+ /// progress. Both sit outside the code's black surround, where the reader doesn't look.
++///
++/// During the pad phase the session's own timer decides what is shown: one image, replaced
++/// every slot and kept nowhere else (PADLINK.md §5.1). The view only turns it.
+ private struct OrbitDisplay: View {
+     @ObservedObject var pairing: OrbitPairingSession
+     let diameter: CGFloat
+@@ -111,13 +181,12 @@ private struct OrbitDisplay: View {
+                     .shadow(color: NX.cyan, radius: 6)
+                     .offset(y: -ring / 2)
+                     .rotationEffect(.degrees(t * 90))
+-                if !pairing.images.isEmpty {
+-                    Image(decorative: pairing.images[tick % pairing.images.count], scale: 1)
+-                        .resizable()
+-                        .interpolation(.none)
+-                        .frame(width: codeSize, height: codeSize)
+-                        .clipShape(Circle())
+-                        .rotationEffect(.degrees((t * 18).truncatingRemainder(dividingBy: 360)))
++                if pairing.padShowing {
++                    if let image = pairing.padImage { code(image, size: codeSize, time: t) }
++                } else if pairing.padReport.ended {
++                    PadPairingBadge(blocks: pairing.padReport.usable)
++                } else if !pairing.images.isEmpty {
++                    code(pairing.images[tick % pairing.images.count], size: codeSize, time: t)
+                 } else {
+                     ProgressView().tint(.white)
+                 }
+@@ -127,11 +196,22 @@ private struct OrbitDisplay: View {
+         .accessibilityElement()
+         .accessibilityLabel("Pairing code. Hold it facing the other phone's screen.")
+     }
++
++    private func code(_ image: CGImage, size: CGFloat, time: TimeInterval) -> some View {
++        Image(decorative: image, scale: 1)
++            .resizable()
++            .interpolation(.none)
++            .frame(width: size, height: size)
++            .clipShape(Circle())
++            .rotationEffect(.degrees((time * 18).truncatingRemainder(dividingBy: 360)))
++    }
+ }
+ 
+ private struct OrbitStepsPanel: View {
+     @ObservedObject var pairing: OrbitPairingSession
+     let groupName: String?
++    let padOption: Binding<Bool>
++    let padEstablished: Bool
+     let close: () -> Void
+ 
+     var body: some View {
+@@ -164,6 +244,15 @@ private struct OrbitStepsPanel: View {
+                         : "Read their card",
+                      done: pairing.stage == .confirming || pairing.stage == .paired, active: pairing.stage == .receiving)
+                 step("They confirm they read ours", done: pairing.stage == .paired, active: pairing.stage == .confirming)
++                if pairing.padOption {
++                    step(PadPairingWords.step(pairing.padReport), done: pairing.padReport.enough,
++                         active: pairing.padReport.running && !pairing.padReport.enough)
++                }
++            }
++
++            // Decided before the phones are raised: once the other phone is seen it stays as it is.
++            if pairing.stage == .looking {
++                PadPairingOptionRow(isOn: padOption)
+             }
+ 
+             if let code = pairing.safetyCode {
+@@ -185,6 +274,10 @@ private struct OrbitStepsPanel: View {
+                     }
+                     .buttonStyle(.plain)
+                 }
++                // For when somebody can read the screen: the phones have parted, or no pad runs.
++                if pairing.padReport.apart || !pairing.padReport.running {
++                    PadPairingResultLines(report: pairing.padReport, established: padEstablished)
++                }
+             }
+         }
+         .padding(16)
+@@ -230,14 +323,56 @@ final class OrbitPairingSession: ObservableObject {
+     var onPaired: ((ContactCard) -> Void)?
+     private var addedPeer = false
+ 
++    // The one-time pad (PADLINK.md §5): nothing below is used unless the option is on.
++    /// "Also make a one-time pad" is on. It can be changed only while no other phone is seen.
++    @Published private(set) var padOption = false
++    /// Where the pad stands: numbers and flags for the screen, nothing secret.
++    @Published private(set) var padReport = PadPairingReport()
++    /// The pad phase's timer decides what the ring shows, not the handshake's loop.
++    @Published private(set) var padShowing = false
++    /// The one image of the current slot. Never cached; replaced, or nil, a slot later.
++    @Published private(set) var padImage: CGImage?
++    /// Whoever we paired with, once the pad option needs to know.
++    @Published private(set) var peerID: IdentityID?
++    var padEngine: PadPairingEngine?
++
+     private let lock = NSLock()
+     private var handshake: OrbitHandshake?
+     private var shownFrames: [OrbitCode.Frame] = []
+     /// Rendered codes by frame; the loop gains ACK frames later but keeps its card frames.
++    /// Handshake frames only: a pad frame is never put here.
+     private var imageCache: [OrbitCode.Frame: CGImage] = [:]
+     private var busy = false
+     private let render = DispatchQueue(label: "app.eptt.orbit.render", qos: .userInitiated)
+ 
++    // Under the lock:
++    /// The pad phase: the exchange, the entropy pool and their rules. Pad bytes exist only in
++    /// here and in the blocks on their way to the engine.
++    private var pad = PadPairingPhase()
++    /// Our card, to start the handshake again if the other phone starts over.
++    private var card: ContactCard?
++    /// Which handshake this is: 0, and one more each time the other phone started over.
++    private var attempt = 0
++    /// The contact the running exchange is with.
++    private var padPeer: IdentityID?
++    /// One more whenever a picture drawn earlier must not be shown any more.
++    private var padShown = 0
++    /// The report last handed to the main thread.
++    private var padReported = PadPairingReport()
++
++    // Main thread only:
++    private var shownAttempt = 0
++    private var inactive = false, sceneCaptured = false, screenCaptured = false, closed = false
++    private var captured: Bool { sceneCaptured || screenCaptured }
++    private var padTimer: DispatchSourceTimer?
++    private let padQueue = DispatchQueue(label: "app.eptt.orbit.pad", qos: .userInitiated)
++    private let motion = PadPairingMotion()
++
++    deinit {
++        padTimer?.cancel()
++        motion.stop()
++    }
++
+     var progress: Double {
+         switch stage {
+         case .looking: return 0.03
+@@ -259,12 +394,14 @@ final class OrbitPairingSession: ObservableObject {
+     func hint(groupName: String?) -> String {
+         switch stage {
+         case .looking:
+-            return slow
++            let hold = slow
+                 ? "Open Optical handshake on the other phone too. Screens facing, tops together, about 15–20 cm apart. Tilt a little if there's glare."
+                 : "Hold the phones screen to screen, tops together, about 15–20 cm apart."
++            return padOption ? "\(hold) \(PadPairingWords.afterTheBuzz)" : hold
+         case .receiving, .confirming:
+-            return "Keep them still until both finish."
++            return padOption ? PadPairingWords.thenThePad : "Keep them still until both finish."
+         case .paired:
++            if padReport.running, !padReport.apart { return PadPairingWords.keepTogether }
+             return groupName.map { "Both phones should show this code. They've been added to \($0)." }
+                 ?? "Both phones should show this code. If they don't, remove the contact and try again."
+         }
+@@ -274,6 +411,7 @@ final class OrbitPairingSession: ObservableObject {
+         lock.lock()
+         guard handshake == nil else { lock.unlock(); return }
+         handshake = OrbitHandshake(card: card)
++        self.card = card
+         lock.unlock()
+         refreshImages()
+         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+@@ -324,6 +462,33 @@ final class OrbitPairingSession: ObservableObject {
+             self.lock.lock()
+             self.busy = false
+             guard let frame, var handshake = self.handshake else { self.lock.unlock(); return }
++            // Pad frames are told apart first, by what they are and not by the session byte the
++            // handshake goes by (PADLINK.md §5.1). None of them ever reaches the handshake.
++            switch self.pad.read(frame, now: Self.now) {
++            case .handshake:
++                break
++            case .dropped:
++                self.lock.unlock()
++                return
++            case .pad(let effects):
++                self.deliver(effects)
++                self.lock.unlock()
++                return
++            }
++            // §5.2 rule 8: the other phone showed pad frames and now shows its card again. It
++            // started over, so the exchange is discarded and this frame begins a new handshake.
++            var startedOver = false
++            if self.pad.isPeerStartingOver(frame, handshake: handshake), let card = self.card {
++                self.deliver(self.pad.peerStartedOver(now: Self.now))
++                // Not this frame's session byte: the test for our own reflection just below
++                // goes by it.
++                var session = UInt8.random(in: 0...255)
++                if session == frame.session { session &+= 1 }
++                handshake = OrbitHandshake(card: card, session: session)
++                self.attempt += 1
++                startedOver = true
++            }
++            let attempt = self.attempt
+             let event = handshake.receive(frame)
+             self.handshake = handshake
+             let ours = frame.session == handshake.session
+@@ -332,7 +497,9 @@ final class OrbitPairingSession: ObservableObject {
+             self.lock.unlock()
+             guard !ours else { return }
+             Task { @MainActor in
+-                self.update(event: event, collected: collected, complete: complete, peer: peer, code: code)
++                if startedOver { self.startOver(attempt: attempt) }
++                self.update(event: event, collected: collected, complete: complete, peer: peer, code: code,
++                            attempt: attempt)
+             }
+         }
+     }
+@@ -341,8 +508,8 @@ final class OrbitPairingSession: ObservableObject {
+     /// can't lose the moment of completion.
+     @MainActor
+     private func update(event: OrbitHandshake.Event?, collected: (have: Int, of: Int), complete: Bool,
+-                        peer: ContactCard?, code: String?) {
+-        guard stage != .paired else { return }
++                        peer: ContactCard?, code: String?, attempt: Int) {
++        guard attempt == shownAttempt, stage != .paired else { return }
+         self.collected = collected
+         if let peer {
+             if !peer.name.isEmpty { peerName = peer.name }
+@@ -357,11 +524,321 @@ final class OrbitPairingSession: ObservableObject {
+             stage = .paired
+             UINotificationFeedbackGenerator().notificationOccurred(.success)
+             onPaired?(peer)
++            if padOption {
++                peerID = peer.id
++                PadPairingCues.paired(name: peer.name)
++                beginPad(with: peer.id, attempt: attempt)
++            }
+         } else {
+             stage = peer != nil ? .confirming : .receiving
+         }
+         refreshImages()
+     }
++
++    /// The other phone started over (PADLINK.md §5.2 rule 8): the screen goes back to looking,
++    /// as if it had just been opened.
++    @MainActor
++    private func startOver(attempt: Int) {
++        shownAttempt = attempt
++        stage = .looking
++        collected = (0, 0)
++        safetyCode = nil
++        peerName = ""
++        peerID = nil
++        addedPeer = false
++        slow = false
++        padImage = nil
++        if padOption { startMotion() }
++    }
++
++    // MARK: - One-time pad (PADLINK.md §4, §5)
++    //
++    // The rules are in `PadPairingPhase`; this is the phone around them: the engine, the 0.25 s
++    // timer, the picture of the slot, and everything that must make a pad frame leave the screen.
++
++    /// Seconds that only ever go forward: the exchange's clock.
++    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
++
++    /// Main thread. Both people decide before the phones are raised: once the other phone is
++    /// seen the option stays as it is.
++    func setPadOption(_ on: Bool) {
++        guard on != padOption, stage == .looking, !closed else { return }
++        lock.lock()
++        pad.setOption(on, now: Self.now)
++        let report = pad.report
++        padReported = report
++        lock.unlock()
++        padOption = report.option
++        padReport = report
++        if report.option { startMotion() } else { motion.stop() }
++    }
++
++    private func startMotion() {
++        motion.start { [weak self] accelerometer, gyroscope, timestamp in
++            self?.mixMotion(accelerometer: accelerometer, gyroscope: gyroscope, timestamp: timestamp)
++        }
++    }
++
++    /// Motion queue: one accelerometer sample with the latest gyroscope sample, for the pool.
++    private func mixMotion(accelerometer: (x: Double, y: Double, z: Double),
++                           gyroscope: (x: Double, y: Double, z: Double), timestamp: TimeInterval) {
++        lock.lock()
++        pad.mixMotion(accelerometer: accelerometer, gyroscope: gyroscope, timestamp: timestamp)
++        lock.unlock()
++    }
++
++    /// Camera queue: every frame the camera delivers, before any is dropped as busy, for the
++    /// pool (PADLINK.md §4). Does nothing while the option is off.
++    func mixCamera(luma: UnsafeRawBufferPointer, width: Int, height: Int, bytesPerRow: Int,
++                   chroma: UnsafeRawBufferPointer?, frameTime: Double, callbackTime: UInt64) {
++        lock.lock()
++        pad.mixCamera(luma: luma, width: width, height: height, bytesPerRow: bytesPerRow, chroma: chroma,
++                      frameTime: frameTime, callbackTime: callbackTime)
++        lock.unlock()
++    }
++
++    /// Main thread. The handshake completed with the option on: the engine says where this
++    /// contact's pad file stands, and the exchange begins from there.
++    private func beginPad(with peer: IdentityID, attempt: Int) {
++        guard !closed, let engine = padEngine else { return }
++        engine.begin(peer) { [weak self] start in
++            DispatchQueue.main.async { self?.padBegan(start, with: peer, attempt: attempt) }
++        }
++    }
++
++    /// Main thread: the engine's answer.
++    private func padBegan(_ start: PadExchangeStart?, with peer: IdentityID, attempt: Int) {
++        let now = Self.now
++        var began = false
++        lock.lock()
++        // The answer is for the handshake that asked; the other phone may have started over
++        // since, or the screen may be gone.
++        if attempt == self.attempt, !closed, padPeer == nil {
++            if let start, let handshake = self.handshake {
++                began = pad.begin(after: handshake, startRound: start.startRound, floor: start.floor, now: now)
++            }
++            if began {
++                padPeer = peer
++                padShown += 1
++                pad.hold(inactive || captured, now: now)
++                deliver(captured ? pad.taint(.captured, now: now) : [])
++            } else {
++                deliver(pad.unavailable())
++            }
++        }
++        lock.unlock()
++        if began {
++            padImage = nil
++            padShowing = true
++            startPadTimer()
++        } else if start != nil {
++            // The engine is ready for an exchange that will not run here: tell it so.
++            padEngine?.ended(peer)
++        }
++    }
++
++    /// What the pad phase asked for, with what is needed to carry it out.
++    private struct PadBatch {
++        let effects: [PadPairingEffect]
++        let peer: IdentityID?
++        let serial: Int
++        let report: PadPairingReport
++    }
++
++    /// With the lock held, on any thread: hands what the pad phase asked for to the main thread.
++    /// Handing over inside the lock keeps everything in the order the exchange produced it,
++    /// whichever thread that was on; the engine gets its calls in that order.
++    private func deliver(_ effects: [PadPairingEffect]) {
++        let batch = PadBatch(effects: effects, peer: padPeer, serial: pad.serial, report: pad.report)
++        if effects.contains(.ended) {
++            padPeer = nil
++            padShown += 1
++        }
++        guard !effects.isEmpty || batch.report != padReported else { return }
++        padReported = batch.report
++        DispatchQueue.main.async { self.perform(batch) }
++    }
++
++    /// Main thread.
++    private func perform(_ batch: PadBatch) {
++        if padReport != batch.report { padReport = batch.report }
++        for effect in batch.effects {
++            switch effect {
++            case .store(let index, let block):
++                let serial = batch.serial
++                guard let peer = batch.peer, let engine = padEngine else {
++                    padStored(index: index, ok: false, serial: serial)
++                    continue
++                }
++                engine.store(index, block, peer) { [weak self] ok in
++                    DispatchQueue.main.async { self?.padStored(index: index, ok: ok, serial: serial) }
++                }
++            case .markSendUsable(let index):
++                if let peer = batch.peer { padEngine?.markSendUsable(index, peer) }
++            case .markDead(let index):
++                if let peer = batch.peer { padEngine?.markDead(index, peer) }
++            case .drop(let floor):
++                if let peer = batch.peer { padEngine?.drop(floor, peer) }
++            case .cue(let cue):
++                Task { @MainActor in PadPairingCues.play(cue) }
++            case .ended:
++                stopPadTimer()
++                padShowing = false
++                padImage = nil
++                lock.lock()
++                let sensors = pad.wantsSensors
++                lock.unlock()
++                if !sensors { motion.stop() }
++                if let peer = batch.peer { padEngine?.ended(peer) }
++            }
++        }
++    }
++
++    /// Main thread: how the engine's write of a block went. Only after a write that succeeded
++    /// does the exchange show the block's digest to the other phone.
++    private func padStored(index: UInt16, ok: Bool, serial: Int) {
++        lock.lock()
++        deliver(pad.stored(index: index, ok: ok, serial: serial))
++        lock.unlock()
++    }
++
++    private func startPadTimer() {
++        stopPadTimer()
++        let timer = DispatchSource.makeTimerSource(queue: padQueue)
++        timer.schedule(deadline: .now(), repeating: PadPairingPhase.frameSeconds, leeway: .milliseconds(5))
++        timer.setEventHandler { [weak self] in self?.padTick() }
++        padTimer = timer
++        timer.resume()
++    }
++
++    private func stopPadTimer() {
++        padTimer?.cancel()
++        padTimer = nil
++    }
++
++    /// Pad queue, every 0.25 s while an exchange runs: asks it for the frame of this slot,
++    /// draws it and hands the one picture to the screen.
++    private func padTick() {
++        lock.lock()
++        let shown = padShown
++        let step = pad.tick(now: Self.now)
++        deliver(step.effects)
++        lock.unlock()
++        switch step.show {
++        case .handshake:
++            return
++        case .ack:
++            DispatchQueue.main.async { self.showPad(nil, ack: true, shown: shown) }
++        case .pad(let frame):
++            let image = Self.padImage(frame)
++            DispatchQueue.main.async { self.showPad(image, ack: false, shown: shown) }
++        }
++    }
++
++    /// Main thread. A picture drawn before a taint, or before the exchange ended, is dropped.
++    private func showPad(_ image: CGImage?, ack: Bool, shown: Int) {
++        lock.lock()
++        let current = shown == padShown
++        lock.unlock()
++        guard current, padShowing, !inactive else { return }
++        padImage = ack ? images.first : image
++    }
++
++    /// A pad frame's picture: drawn for one slot, held by nothing but the image, and its pixels
++    /// overwritten when the image is let go.
++    private static func padImage(_ frame: OrbitCode.Frame) -> CGImage? {
++        let size = imageSize, count = size * size
++        var pixels = OrbitCode.render(frame, size: size)
++        guard pixels.count == count else { return nil }
++        let copy = UnsafeMutableRawPointer.allocate(byteCount: count, alignment: 1)
++        copy.copyMemory(from: pixels, byteCount: count)
++        pixels.withUnsafeMutableBytes { _ = $0.initializeMemory(as: UInt8.self, repeating: 0) }
++        guard let provider = CGDataProvider(dataInfo: nil, data: copy, size: count, releaseData: { _, data, size in
++            let bytes = UnsafeMutableRawPointer(mutating: data)
++            bytes.initializeMemory(as: UInt8.self, repeating: 0, count: size)
++            bytes.deallocate()
++        }) else {
++            copy.initializeMemory(as: UInt8.self, repeating: 0, count: count)
++            copy.deallocate()
++            return nil
++        }
++        return CGImage(width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: size,
++                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: 0),
++                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
++    }
++
++    // MARK: Taint (PADLINK.md §5.1)
++
++    /// Main thread. The round in progress is abandoned and the picture is taken off the screen
++    /// at once; the next slot shows what the exchange then produces, a STATUS with no digest.
++    /// While the cause lasts the other phone's frames are not fed to the exchange.
++    private func taintPad(_ cause: PadPairingTaint) {
++        let now = Self.now
++        lock.lock()
++        pad.hold(inactive || captured || closed, now: now)
++        padShown += 1
++        deliver(pad.taint(cause, now: now))
++        lock.unlock()
++        padImage = nil
++    }
++
++    /// Main thread: a cause is gone. If none is left, the other phone's frames count again.
++    private func releasePad() {
++        lock.lock()
++        pad.hold(inactive || captured || closed, now: Self.now)
++        lock.unlock()
++    }
++
++    /// Main thread: the app is about to stop being active. iOS photographs the screen for the
++    /// app switcher after this; the picture must be gone by then.
++    func appResignedActive() {
++        inactive = true
++        taintPad(.inactive)
++    }
++
++    func appBecameActive() {
++        guard inactive else { return }
++        inactive = false
++        releasePad()
++    }
++
++    func screenshotTaken() {
++        taintPad(.screenshot)
++    }
++
++    /// Main thread: recording, mirroring or sharing of the screen started or stopped, as the
++    /// screens themselves report it.
++    func screenCaptureChanged() {
++        let was = captured
++        screenCaptured = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen.isCaptured }
++            .contains(true)
++        captureChanged(from: was)
++    }
++
++    /// Main thread: the same, as the scene's traits report it.
++    func setSceneCaptured(_ on: Bool) {
++        let was = captured
++        sceneCaptured = on
++        captureChanged(from: was)
++    }
++
++    private func captureChanged(from was: Bool) {
++        guard captured != was else { return }
++        if captured { taintPad(.captured) } else { releasePad() }
++    }
++
++    /// Main thread: the screen is going away. The exchange ends, the engine is told, and what
++    /// was held of the pad (the round in progress, the pool) is overwritten and let go.
++    func close() {
++        guard !closed else { return }
++        closed = true
++        motion.stop()
++        lock.lock()
++        padShown += 1
++        deliver(pad.close(now: Self.now))
++        lock.unlock()
++        padImage = nil
++    }
+ }
+ 
+ // MARK: - Camera
+@@ -385,6 +862,11 @@ private struct OrbitCamera: UIViewControllerRepresentable {
+ 
+         override func viewDidLoad() {
+             super.viewDidLoad()
++            // A pad frame must not be on a screen that is being recorded or mirrored
++            // (PADLINK.md §5.1): the session hears of it from here and from the screens.
++            registerForTraitChanges([UITraitSceneCaptureState.self]) { (controller: Controller, _: UITraitCollection) in
++                controller.session?.setSceneCaptured(controller.traitCollection.sceneCaptureState == .active)
++            }
+             guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front),
+                   let input = try? AVCaptureDeviceInput(device: device), capture.canAddInput(input) else { return }
+             capture.sessionPreset = capture.canSetSessionPreset(.vga640x480) ? .vga640x480 : .medium
+@@ -410,6 +892,11 @@ private struct OrbitCamera: UIViewControllerRepresentable {
+             queue.async { capture.startRunning() }
+         }
+ 
++        override func viewDidAppear(_ animated: Bool) {
++            super.viewDidAppear(animated)
++            session?.setSceneCaptured(traitCollection.sceneCaptureState == .active)
++        }
++
+         override func viewWillDisappear(_ animated: Bool) {
+             super.viewWillDisappear(animated)
+             let capture = self.capture
+@@ -422,10 +909,27 @@ private struct OrbitCamera: UIViewControllerRepresentable {
+             CVPixelBufferLockBaseAddress(buffer, .readOnly)
+             defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+             guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return }
+-            session.readFrame(luma: base.assumingMemoryBound(to: UInt8.self),
+-                              width: CVPixelBufferGetWidthOfPlane(buffer, 0),
+-                              height: CVPixelBufferGetHeightOfPlane(buffer, 0),
+-                              stride: CVPixelBufferGetBytesPerRowOfPlane(buffer, 0))
++            let width = CVPixelBufferGetWidthOfPlane(buffer, 0), height = CVPixelBufferGetHeightOfPlane(buffer, 0)
++            let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
++            // Every frame goes to the entropy pool of the pad option, whole, before the reader
++            // drops any as busy (PADLINK.md §4). Without the option this does nothing.
++            if width > 0, height > 0, stride >= width {
++                var chroma: UnsafeRawBufferPointer?
++                if CVPixelBufferGetPlaneCount(buffer) > 1, let plane = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) {
++                    // CbCr, two bytes a pixel. Counted to the last pixel of the last row, which
++                    // is certainly inside the plane.
++                    let rows = CVPixelBufferGetHeightOfPlane(buffer, 1), row = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
++                    let pixels = 2 * CVPixelBufferGetWidthOfPlane(buffer, 1)
++                    if rows > 0, pixels > 0, row >= pixels {
++                        chroma = UnsafeRawBufferPointer(start: UnsafeRawPointer(plane), count: (rows - 1) * row + pixels)
++                    }
++                }
++                session.mixCamera(luma: UnsafeRawBufferPointer(start: UnsafeRawPointer(base), count: (height - 1) * stride + width),
++                                  width: width, height: height, bytesPerRow: stride, chroma: chroma,
++                                  frameTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds,
++                                  callbackTime: mach_absolute_time())
++            }
++            session.readFrame(luma: base.assumingMemoryBound(to: UInt8.self), width: width, height: height, stride: stride)
+         }
+     }
+ }
+diff --git a/App/iOS/UI/PadPairingPhase.swift b/App/iOS/UI/PadPairingPhase.swift
+new file mode 100644
+index 0000000..a289417
+--- /dev/null
++++ b/App/iOS/UI/PadPairingPhase.swift
+@@ -0,0 +1,556 @@
++import Foundation
++import EPTTCore
++
++// The pad phase of the pairing screen (docs/PADLINK.md §4, §5) without the screen: which code
++// read goes where, what the next 0.25 s slot shows, what the engine is asked to write, and which
++// cue the two people get. No UIKit, no clock of its own, no storage. `OrbitPairingSession` owns
++// one of these under its lock and carries out what it returns.
++//
++// Every call into the core's `OrbitPadExchange` and `PadEntropyPool` is in this file.
++
++/// What the two people are told without looking (§5.4): the screens face each other.
++enum PadPairingCue: Equatable {
++    /// One more block this phone may send with; `count` so far on this screen. One light tick.
++    case block(count: Int)
++    /// The target is reached: three strong ticks. Once per screen; the exchange carries on.
++    case enough
++    /// The pad stopped or cannot start: an error buzz, once per cause.
++    case failed(PadPairingFailure)
++}
++
++enum PadPairingFailure: Hashable {
++    /// The engine gave no start value: the pad file on this phone cannot be used.
++    case unavailable
++    /// The screen is being recorded or mirrored.
++    case captured
++    /// The entropy pool has had nothing to give for five seconds.
++    case randomness
++    /// A block could not be written to the pad file.
++    case storage
++}
++
++/// Why a round is abandoned from outside (§5.1 Taint). Two more causes need no name here: the
++/// exchange itself sees the other phone go out of sight, and the screen going away ends it.
++enum PadPairingTaint: Equatable {
++    case captured, screenshot, inactive
++}
++
++/// What the screen must do for the pad phase, in the order given.
++enum PadPairingEffect: Equatable {
++    /// Have the engine write the block to the pad file, then report with `stored(index:ok:…)`.
++    case store(index: UInt16, block: Data)
++    case markSendUsable(index: UInt16)
++    case markDead(index: UInt16)
++    case drop(below: UInt16)
++    case cue(PadPairingCue)
++    /// The exchange is over: tell the engine, stop the timer, give the display back.
++    case ended
++}
++
++/// A block is pad. Nothing of it is ever printed, whatever prints an effect.
++extension PadPairingEffect: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
++    var description: String {
++        switch self {
++        case .store(let index, _): return "store(\(index))"
++        case .markSendUsable(let index): return "markSendUsable(\(index))"
++        case .markDead(let index): return "markDead(\(index))"
++        case .drop(let floor): return "drop(below: \(floor))"
++        case .cue(let cue): return "cue(\(cue))"
++        case .ended: return "ended"
++        }
++    }
++    var debugDescription: String { description }
++    var customMirror: Mirror { Mirror(self, children: [:], displayStyle: .enum) }
++}
++
++/// Where the pad stands, for the screen. Numbers and flags only: nothing here is secret.
++struct PadPairingReport: Equatable {
++    /// "Also make a one-time pad" is on.
++    var option = false
++    /// The engine gave no start value: no pad phase on this phone.
++    var unavailable = false
++    /// An exchange is going on.
++    var running = false
++    /// An exchange ran on this screen and is over.
++    var ended = false
++    /// The other phone has shown a pad frame: its option is on too.
++    var peerSeen = false
++    /// A pad frame from the other phone was read within the last second.
++    var live = false
++    /// Not live for a second or more: the phones are apart, somebody may be reading this screen.
++    var apart = true
++    /// Blocks this phone may send with, made on this screen; how many are link blocks (even
++    /// index) and text blocks (odd index).
++    var usable = 0, linkUsable = 0, textUsable = 0
++    /// Blocks written, and blocks the other phone holds differently.
++    var stored = 0, dead = 0
++    var storeFailures = 0
++    /// The target of §5.4 was reached on this screen.
++    var enough = false
++    /// A round is waiting for this phone's contribution.
++    var waitingForEntropy = false
++    /// It waited five seconds or more.
++    var stalled = false
++    /// The screen was recorded or mirrored during the exchange.
++    var captured = false
++    /// Whole seconds since the exchange began.
++    var seconds = 0.0
++    /// Seconds per send-usable block of this exchange, from the first frame read.
++    var secondsPerBlock: Double?
++
++    // The pool's numbers (§4), so that they can be read off real phones.
++    var framesSeen = 0, framesHealthy = 0
++    var lastPairs = 0
++    var lastFraction = 0.0
++    var lastUnhealthy: String?
++    var motionSamples = 0, motionHealthy = 0
++    var bitsPerSecond = 0.0
++    var outputs = 0
++}
++
++struct PadPairingPhase {
++    /// How long one pad frame stays up.
++    static let frameSeconds = OrbitCode.padFrameSeconds
++    /// One contribution: our share of a block.
++    static let contributionLength = OrbitPadExchange.blockLength
++    /// The pool gave nothing for this long while the other phone is there: say so (§5.4).
++    static let stallSeconds = 5.0
++    /// Not live for this long: the phones have parted.
++    static let partedSeconds = 1.0
++    /// §5.4: four blocks, two of them link blocks (§7.3: the strong ticks come no earlier than
++    /// two link blocks).
++    static let targetBlocks = 4, targetLinkBlocks = 2
++
++    /// Where a decoded code goes.
++    enum Route: Equatable {
++        /// Not a pad frame: the handshake's, as before Padlink.
++        case handshake
++        /// A pad frame that is nobody's business: our own reflection, a frame while no exchange
++        /// runs or while the screen is recorded, or one that is not the other phone's.
++        case dropped
++        /// The other phone's pad frame, taken by the exchange.
++        case pad([PadPairingEffect])
++    }
++
++    /// What the next slot shows.
++    enum Show: Equatable {
++        /// Nothing of ours: no exchange runs, the handshake's own frames are on.
++        case handshake
++        /// The handshake's ACK (§5.1: alternated with our STATUS until the other phone's first
++        /// pad frame, so a phone that still needs the ACK gets it).
++        case ack
++        /// This pad frame, for this slot only.
++        case pad(OrbitCode.Frame)
++    }
++
++    private var pool: PadEntropyPool?
++    private var exchange: OrbitPadExchange?
++    private(set) var report = PadPairingReport()
++    /// Counts the exchanges begun on this screen, so that the answer to a write asked for by an
++    /// earlier one is not taken for this one's.
++    private(set) var serial = 0
++    /// While the cause of a taint lasts no frame is fed to the exchange.
++    private var held = false
++    private var slot = 0
++    private var usableNow = 0
++    private var cued = Set<PadPairingFailure>()
++    private var peerShownPad = false
++    private var poolSince: TimeInterval?
++    private var beganAt: TimeInterval?, firstLiveAt: TimeInterval?, lastLiveAt: TimeInterval?
++    private var waitingSince: TimeInterval?
++
++    // MARK: - The option, and the pool behind it
++
++    /// Switches "Also make a one-time pad". On: a pool seeded from the system generator starts
++    /// taking what the camera and the motion sensors deliver. Not while an exchange runs.
++    mutating func setOption(_ on: Bool, now: TimeInterval) {
++        guard on != report.option, exchange == nil else { return }
++        report = PadPairingReport()
++        report.option = on
++        if on { arm(now: now) } else { disarm() }
++    }
++
++    /// The sensors are wanted: there is a pool to mix them into.
++    var wantsSensors: Bool { pool != nil }
++
++    private mutating func arm(now: TimeInterval) {
++        disarm()
++        var generator = SystemRandomNumberGenerator()
++        var seed = Data((0 ..< PadEntropyPool.stateLength).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
++        pool = PadEntropyPool(seed: seed)
++        seed.resetBytes(in: 0 ..< seed.count)
++        poolSince = now
++    }
++
++    private mutating func disarm() {
++        pool?.wipe()
++        pool = nil
++        poolSince = nil
++    }
++
++    /// One camera frame, all of it (§4). Camera queue, for every frame delivered.
++    mutating func mixCamera(luma: UnsafeRawBufferPointer, width: Int, height: Int, bytesPerRow: Int,
++                            chroma: UnsafeRawBufferPointer?, frameTime: Double, callbackTime: UInt64) {
++        pool?.mixCamera(luma: luma, width: width, height: height, bytesPerRow: bytesPerRow, chroma: chroma,
++                        timestamps: (frame: frameTime, callback: callbackTime))
++    }
++
++    /// One accelerometer sample with the latest gyroscope sample (§4).
++    mutating func mixMotion(accelerometer: (x: Double, y: Double, z: Double),
++                            gyroscope: (x: Double, y: Double, z: Double), timestamp: TimeInterval) {
++        pool?.mixMotion(accelerometer: accelerometer, gyroscope: gyroscope, timestamp: timestamp)
++    }
++
++    /// Our share of a block: `S XOR E`, `S` from the system generator and `E` from the pool.
++    /// Nil while the pool has not a whole contribution ready: the round waits, it never goes
++    /// ahead on the system generator alone.
++    private static func contribution(from pool: inout PadEntropyPool?) -> Data? {
++        guard var bytes = pool?.take(contributionLength), bytes.count == contributionLength else { return nil }
++        var generator = SystemRandomNumberGenerator()
++        for i in bytes.indices { bytes[i] ^= UInt8.random(in: .min ... .max, using: &generator) }
++        return bytes
++    }
++
++    // MARK: - Beginning
++
++    /// The handshake completed and the engine gave the start round and floor of this contact's
++    /// pad file. False, changing nothing, unless the option is on, no exchange runs and the
++    /// handshake really is complete.
++    mutating func begin(after handshake: OrbitHandshake, startRound: UInt16, floor: UInt16, now: TimeInterval) -> Bool {
++        guard report.option, exchange == nil, let localIsLow = handshake.localIsLow,
++              let cardLow = handshake.cardLow, let cardHigh = handshake.cardHigh else { return false }
++        if pool == nil { arm(now: now) }
++        let fresh = OrbitPadExchange(localIsLow: localIsLow, cardLow: cardLow, cardHigh: cardHigh,
++                                     startRound: startRound, floor: floor)
++        serial += 1
++        slot = 0
++        usableNow = 0
++        peerShownPad = false
++        beganAt = now
++        firstLiveAt = nil
++        lastLiveAt = nil
++        waitingSince = nil
++        report.unavailable = false
++        report.running = true
++        report.ended = false
++        report.stalled = false
++        report.captured = false
++        report.secondsPerBlock = nil
++        note(fresh, now: now)
++        exchange = fresh
++        return true
++    }
++
++    /// The engine gave no start value: there is no pad phase on this phone.
++    mutating func unavailable() -> [PadPairingEffect] {
++        guard report.option, exchange == nil else { return [] }
++        report.unavailable = true
++        return cue(.unavailable)
++    }
++
++    // MARK: - Reading
++
++    /// Routes one decoded code. Pad frames are told apart first, by their `total` alone, so the
++    /// handshake's random session byte can never hide one (§5.1). Of pad frames only the other
++    /// phone's reach the exchange: ours is our reflection in its glass.
++    mutating func read(_ frame: OrbitCode.Frame, now: TimeInterval) -> Route {
++        guard frame.total == OrbitCode.padTotal else { return .handshake }
++        guard !held, var x = exchange, frame.session == x.peerSession else { return .dropped }
++        exchange = nil              // `x` is the only copy while it changes: nothing secret is duplicated
++        let events = x.receive(frame, now: now)
++        var effects: [PadPairingEffect] = []
++        for event in events {
++            switch event {
++            case .store(let index, let block):
++                effects.append(.store(index: index, block: block))
++            case .sendUsable(let index):
++                report.usable += 1
++                usableNow += 1
++                if index % 2 == 0 { report.linkUsable += 1 } else { report.textUsable += 1 }
++                if let first = firstLiveAt ?? beganAt {
++                    report.secondsPerBlock = ((now - first) / Double(usableNow) * 10).rounded() / 10
++                }
++                effects.append(.markSendUsable(index: index))
++                effects.append(.cue(.block(count: report.usable)))
++                if !report.enough, report.usable >= Self.targetBlocks, report.linkUsable >= Self.targetLinkBlocks {
++                    report.enough = true
++                    effects.append(.cue(.enough))
++                }
++            case .dead(let index):
++                report.dead += 1
++                effects.append(.markDead(index: index))
++            case .dropBelow(let floor):
++                effects.append(.drop(below: floor))
++            }
++        }
++        note(x, now: now)
++        exchange = x
++        return .pad(effects)
++    }
++
++    /// §5.2 rule 8: the other phone showed pad frames and now shows a contact card again, so it
++    /// started over. Before its first pad frame a card frame means nothing: it completes later
++    /// than we do and loops its card until then.
++    func isPeerStartingOver(_ frame: OrbitCode.Frame, handshake: OrbitHandshake) -> Bool {
++        report.option && peerShownPad && handshake.isComplete && handshake.isCardFrame(frame)
++    }
++
++    /// Rule 8: the exchange is discarded with everything the pool had ready, and the screen
++    /// goes back to the handshake. A new pool takes over for the exchange that follows it.
++    mutating func peerStartedOver(now: TimeInterval) -> [PadPairingEffect] {
++        let effects = finish(now: now)
++        peerShownPad = false
++        report.ended = false
++        report.unavailable = false
++        report.peerSeen = false
++        if report.option { arm(now: now) }
++        return effects
++    }
++
++    // MARK: - Showing
++
++    /// The 0.25 s step: what this slot shows, and what there is to do.
++    mutating func tick(now: TimeInterval) -> (show: Show, effects: [PadPairingEffect]) {
++        guard var x = exchange else { return (.handshake, []) }
++        exchange = nil
++        slot += 1
++        let show: Show
++        if !x.peerSeen, slot % 2 == 0 {
++            show = .ack
++        } else {
++            var pool = self.pool
++            self.pool = nil
++            var given: Data?
++            let frame = x.nextFrame(now: now) {
++                given = Self.contribution(from: &pool)
++                return given
++            }
++            // The exchange keeps its own copy for the round; ours is not left lying about.
++            let length = given?.count ?? 0
++            given?.resetBytes(in: 0 ..< length)
++            self.pool = pool
++            show = .pad(frame)
++        }
++        var effects: [PadPairingEffect] = []
++        let progress = x.progress
++        if progress.isLive, progress.waitingForEntropy {
++            let since = waitingSince ?? now
++            waitingSince = since
++            if now - since >= Self.stallSeconds {
++                report.stalled = true
++                effects += cue(.randomness)
++            }
++        } else {
++            waitingSince = nil
++        }
++        note(x, now: now)
++        exchange = x
++        // The phones parted after at least one block: that is the end of it (§5, §5.4). Not
++        // while we are the ones not looking (`held`): then nothing says they parted.
++        if !held, !progress.isLive, progress.sendUsable > 0, let last = lastLiveAt, now - last > Self.partedSeconds {
++            return (.handshake, effects + finish(now: now))
++        }
++        return (show, effects)
++    }
++
++    /// The engine's answer to `.store`. `serial` is the one current when the effect was handed
++    /// out. Only after a write that succeeded does the exchange show the block's digest.
++    mutating func stored(index: UInt16, ok: Bool, serial: Int) -> [PadPairingEffect] {
++        guard serial == self.serial, var x = exchange else { return [] }
++        exchange = nil
++        x.stored(index: index, ok: ok)
++        exchange = x
++        if ok {
++            report.stored += 1
++            return []
++        }
++        report.storeFailures += 1
++        return cue(.storage)
++    }
++
++    // MARK: - Taint, and the end
++
++    /// §5.1 Taint: the round in progress is abandoned and nothing but the zero-digest STATUS is
++    /// produced until the other phone's next pad frame is read.
++    mutating func taint(_ cause: PadPairingTaint, now: TimeInterval) -> [PadPairingEffect] {
++        guard var x = exchange else { return [] }
++        exchange = nil
++        x.taint(now: now)
++        waitingSince = nil
++        var effects: [PadPairingEffect] = []
++        if cause == .captured {
++            report.captured = true
++            effects = cue(.captured)
++        }
++        note(x, now: now)
++        exchange = x
++        return effects
++    }
++
++    /// A taint is a moment; its cause may last (the screen is still recorded, the app is not
++    /// active). While it does, the other phone's frames are dropped, so the exchange cannot
++    /// become live; and since we are not looking, not seeing the other phone does not count as
++    /// the phones having parted. That clock starts again when the cause is gone.
++    mutating func hold(_ on: Bool, now: TimeInterval) {
++        if held, !on, lastLiveAt != nil { lastLiveAt = now }
++        held = on
++    }
++
++    /// The screen is going away: the exchange ends and the pool is wiped.
++    mutating func close(now: TimeInterval) -> [PadPairingEffect] {
++        let effects = finish(now: now)
++        disarm()
++        return effects
++    }
++
++    /// Ends the exchange, if one runs. Its round in progress is abandoned first, which zeroes
++    /// our contribution and the other phone's chunks; the pool is wiped; both are let go.
++    private mutating func finish(now: TimeInterval) -> [PadPairingEffect] {
++        guard var x = exchange else { return [] }
++        exchange = nil
++        x.taint(now: now)
++        numbers(now: now)
++        disarm()
++        waitingSince = nil
++        report.running = false
++        report.ended = true
++        report.live = false
++        report.apart = true
++        report.waitingForEntropy = false
++        return [.ended]
++    }
++
++    // MARK: - Inside
++
++    private mutating func cue(_ failure: PadPairingFailure) -> [PadPairingEffect] {
++        cued.insert(failure).inserted ? [.cue(.failed(failure))] : []
++    }
++
++    /// Copies what the screen may know out of the exchange.
++    private mutating func note(_ x: OrbitPadExchange, now: TimeInterval) {
++        let progress = x.progress
++        if x.peerSeen { peerShownPad = true }
++        if progress.isLive {
++            firstLiveAt = firstLiveAt ?? now
++            lastLiveAt = now
++        }
++        report.peerSeen = x.peerSeen
++        report.live = progress.isLive
++        report.apart = !progress.isLive && (lastLiveAt.map { now - $0 >= Self.partedSeconds } ?? true)
++        report.waitingForEntropy = progress.isLive && progress.waitingForEntropy
++        report.seconds = beganAt.map { (now - $0).rounded(.down) } ?? 0
++        // While the phones face each other nobody reads the numbers: they are brought up to
++        // date when somebody can.
++        if report.apart { numbers(now: now) }
++    }
++
++    /// The pool's statistics, for the diagnostics line.
++    private mutating func numbers(now: TimeInterval) {
++        guard let stats = pool?.stats else { return }
++        report.framesSeen = stats.framesSeen
++        report.framesHealthy = stats.framesHealthy
++        report.lastPairs = stats.lastPairs
++        report.lastFraction = (stats.lastFraction * 100).rounded() / 100
++        report.lastUnhealthy = stats.lastUnhealthy.map { String(describing: $0) }
++        report.motionSamples = stats.motionSamples
++        report.motionHealthy = stats.motionHealthy
++        report.outputs = stats.outputsReleased
++        let elapsed = poolSince.map { now - $0 } ?? 0
++        let credited = stats.cameraBits + stats.motionHealthy * PadEntropyPool.motionCredit
++        report.bitsPerSecond = elapsed >= 1 ? (Double(credited) / elapsed).rounded() : 0
++    }
++}
++
++// MARK: - Words
++
++/// What the pairing screen says about the pad. Here, and only on the pad option of this screen,
++/// the app says "one-time pad" (§9).
++enum PadPairingWords {
++    static let option = "Also make a one-time pad"
++    static let optionNote = "Both of you switch this on before raising the phones. It takes about 30 seconds more."
++    static let stepTitle = "Make a one-time pad"
++
++    /// Added to the hint while the phones are still down, and while they pair.
++    static let afterTheBuzz = "Keep them together after the first buzz."
++    static let thenThePad = "Keep them still until both finish, then keep holding for the one-time pad."
++    /// The hint while the exchange runs.
++    static let keepTogether = "Keep the phones together: one tick per block, three strong ticks when there is enough."
++
++    /// How long the other phone gets to show its first pad frame before we say its option is off.
++    static let patienceSeconds = 4.0
++
++    static func step(_ report: PadPairingReport) -> String {
++        report.usable > 0 ? "\(stepTitle) · \(blocks(report.usable))" : stepTitle
++    }
++
++    private static func blocks(_ count: Int) -> String { count == 1 ? "1 block" : "\(count) blocks" }
++
++    /// The line under the safety code: how many blocks were made and what they are enough for,
++    /// or why none were (§5.4). Nil when there is nothing to say (the option is off, or the
++    /// phones are not paired yet). `established`: the engine holds an established pad for this
++    /// contact, whatever was made on this screen.
++    static func result(_ report: PadPairingReport, established: Bool) -> String? {
++        guard report.option else { return nil }
++        if report.unavailable {
++            return "No one-time pad was made: the pad on this phone could not be used. You are paired as usual."
++        }
++        guard report.running || report.ended else { return nil }
++        let again = "Not enough pad to secure the link yet. Pair again and keep the phones together until three strong ticks."
++        if report.usable > 0 {
++            let made = "One-time pad: \(blocks(report.usable))."
++            let messages = 2 * report.textUsable
++            if report.linkUsable >= PadPairingPhase.targetLinkBlocks {
++                return messages > 0
++                    ? "\(made) Enough to secure the link and for \(messages) messages each way."
++                    : "\(made) Enough to secure the link, with none left over for messages."
++            }
++            if established {
++                return "\(made) Added to the pad you already share: \(2 * report.linkUsable) more link restarts and \(messages) more messages each way."
++            }
++            return report.ended ? again
++                : "Not enough pad to secure the link yet: keep the phones together until three strong ticks."
++        }
++        if report.captured {
++            return "No one-time pad was made: the screen was being recorded or mirrored."
++        }
++        if report.storeFailures > 0 {
++            return "No one-time pad was made: this phone could not save it."
++        }
++        if !report.peerSeen {
++            return report.seconds >= patienceSeconds
++                ? "No one-time pad was made: the other phone did not switch it on. Both of you turn on “\(option)” before raising the phones."
++                : "Waiting for the other phone's one-time pad…"
++        }
++        if report.stalled || report.waitingForEntropy {
++            return "No one-time pad was made: this phone could not gather enough randomness. More light, or hold the phones in your hands."
++        }
++        return report.ended ? again
++            : "Not enough pad to secure the link yet: keep the phones together until three strong ticks."
++    }
++
++    /// The pool's numbers and the measured rate in one small line (§4, "Status of A1"): to be
++    /// read off real phones. It stays in the build on purpose.
++    static func diagnostics(_ report: PadPairingReport) -> String? {
++        guard report.option, report.framesSeen > 0 || report.motionSamples > 0 else { return nil }
++        var parts = ["camera \(report.framesHealthy)/\(report.framesSeen)",
++                     "n \(report.lastPairs) f \(String(format: "%.2f", report.lastFraction))",
++                     "motion \(report.motionHealthy)/\(report.motionSamples)",
++                     "\(Int(report.bitsPerSecond)) bit/s",
++                     "out \(report.outputs)"]
++        if let seconds = report.secondsPerBlock { parts.append("\(String(format: "%.1f", seconds)) s/block") }
++        if let reason = report.lastUnhealthy { parts.append("last stall: \(reason)") }
++        return parts.joined(separator: " · ")
++    }
++
++    /// For VoiceOver.
++    static func announcement(_ cue: PadPairingCue) -> String {
++        switch cue {
++        case .block(let count): return "One-time pad: \(blocks(count))"
++        case .enough: return "Enough pad"
++        case .failed(.unavailable): return "No one-time pad: the pad on this phone could not be used"
++        case .failed(.captured): return "One-time pad stopped: the screen is being recorded"
++        case .failed(.randomness): return "One-time pad waiting: not enough randomness. More light, or hold the phones in your hands"
++        case .failed(.storage): return "One-time pad: a block could not be saved"
++        }
++    }
++}
+diff --git a/App/iOS/UI/PadPairingSupport.swift b/App/iOS/UI/PadPairingSupport.swift
+new file mode 100644
+index 0000000..720300a
+--- /dev/null
++++ b/App/iOS/UI/PadPairingSupport.swift
+@@ -0,0 +1,121 @@
++import AudioToolbox
++import CoreHaptics
++import CoreMotion
++import UIKit
++import EPTTCore
++
++// What the pad phase of the pairing screen needs from the phone (docs/PADLINK.md §4, §5.4): the
++// engine, which alone reads and writes pad files; the motion sensors, for the entropy pool; and
++// the cues two people get while their screens face each other.
++
++/// The engine as the pairing screen uses it for a pad. The engine's queue is the only owner of
++/// the pad files (§6.1); the screen hands blocks over and is told how each write went.
++struct PadPairingEngine {
++    /// Nil: the contact is unknown or blocked, or its pad file cannot be read.
++    var begin: (_ peer: IdentityID, _ completion: @escaping (PadExchangeStart?) -> Void) -> Void
++    /// True only when the block is in the pad file on disk.
++    var store: (_ index: UInt16, _ block: Data, _ peer: IdentityID, _ completion: @escaping (Bool) -> Void) -> Void
++    var markSendUsable: (_ index: UInt16, _ peer: IdentityID) -> Void
++    var markDead: (_ index: UInt16, _ peer: IdentityID) -> Void
++    var drop: (_ floor: UInt16, _ peer: IdentityID) -> Void
++    /// The exchange with this contact is over.
++    var ended: (_ peer: IdentityID) -> Void
++}
++
++/// Raw accelerometer and gyroscope samples at 100 Hz while the pairing screen is up with the pad
++/// option on (§4): a second source for the entropy pool, one that does not depend on the light.
++/// Nothing is kept here but the latest gyroscope sample, to pair with each accelerometer sample.
++final class PadPairingMotion {
++    typealias Sample = (_ accelerometer: (x: Double, y: Double, z: Double),
++                        _ gyroscope: (x: Double, y: Double, z: Double), _ timestamp: TimeInterval) -> Void
++
++    private let manager = CMMotionManager()
++    /// One at a time, and never the main thread.
++    private let queue: OperationQueue = {
++        let queue = OperationQueue()
++        queue.name = "app.eptt.orbit.motion"
++        queue.maxConcurrentOperationCount = 1
++        return queue
++    }()
++    /// Read and written on `queue` only.
++    private var gyroscope: (x: Double, y: Double, z: Double)?
++
++    /// Starts both sensors; `sample` is called on a background queue for every accelerometer
++    /// sample once a gyroscope sample exists. Does nothing on a device without both.
++    func start(_ sample: @escaping Sample) {
++        stop()
++        guard manager.isAccelerometerAvailable, manager.isGyroAvailable else { return }
++        manager.accelerometerUpdateInterval = 0.01
++        manager.gyroUpdateInterval = 0.01
++        manager.startGyroUpdates(to: queue) { [weak self] data, _ in
++            guard let self, let rate = data?.rotationRate else { return }
++            self.gyroscope = (rate.x, rate.y, rate.z)
++        }
++        manager.startAccelerometerUpdates(to: queue) { [weak self] data, _ in
++            guard let self, let data, let gyroscope = self.gyroscope else { return }
++            let acceleration = data.acceleration
++            sample((acceleration.x, acceleration.y, acceleration.z), gyroscope, data.timestamp)
++        }
++    }
++
++    func stop() {
++        if manager.isAccelerometerActive { manager.stopAccelerometerUpdates() }
++        if manager.isGyroActive { manager.stopGyroUpdates() }
++        queue.addOperation { [weak self] in self?.gyroscope = nil }
++    }
++
++    deinit {
++        manager.stopAccelerometerUpdates()
++        manager.stopGyroUpdates()
++    }
++}
++
++/// The cues of the pad phase (§5.4). Ticks where there is a Taptic Engine, a short system sound
++/// where there is none (iPad), and the same said aloud for VoiceOver.
++@MainActor
++enum PadPairingCues {
++    private static let hasHaptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
++    /// System sounds: a key tick, the positive and the negative acknowledgement tone.
++    private static let tickSound: SystemSoundID = 1104, pairedSound: SystemSoundID = 1054, errorSound: SystemSoundID = 1053
++
++    /// Beside the pairing buzz, which stays as it is: its sound on a device that cannot buzz,
++    /// and the word for VoiceOver.
++    static func paired(name: String) {
++        if !hasHaptics { AudioServicesPlaySystemSound(pairedSound) }
++        announce(name.isEmpty ? "Paired" : "Paired with \(name)")
++    }
++
++    static func play(_ cue: PadPairingCue) {
++        switch cue {
++        case .block:
++            tick(.light)
++        case .enough:
++            // After the block's own tick, so the three are felt apart from it.
++            Task { @MainActor in
++                for _ in 0 ..< 3 {
++                    try? await Task.sleep(nanoseconds: 150_000_000)
++                    tick(.heavy)
++                }
++            }
++        case .failed:
++            if hasHaptics {
++                UINotificationFeedbackGenerator().notificationOccurred(.error)
++            } else {
++                AudioServicesPlaySystemSound(errorSound)
++            }
++        }
++        announce(PadPairingWords.announcement(cue))
++    }
++
++    private static func tick(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
++        if hasHaptics {
++            UIImpactFeedbackGenerator(style: style).impactOccurred()
++        } else {
++            AudioServicesPlaySystemSound(tickSound)
++        }
++    }
++
++    private static func announce(_ words: String) {
++        UIAccessibility.post(notification: .announcement, argument: words)
++    }
++}
+diff --git a/App/iOS/UI/PadPairingViews.swift b/App/iOS/UI/PadPairingViews.swift
+new file mode 100644
+index 0000000..267a393
+--- /dev/null
++++ b/App/iOS/UI/PadPairingViews.swift
+@@ -0,0 +1,129 @@
++import SwiftUI
++
++// The pad's part of the pairing screen (docs/PADLINK.md §5.4, §9): the option and what is said
++// before it is switched on, and what the screen says once the phones have parted.
++
++/// "Also make a one-time pad": offered before the phones are raised, off unless the person
++/// came here to make one. Both people must switch it on, or nothing happens.
++struct PadPairingOptionRow: View {
++    @Binding var isOn: Bool
++
++    var body: some View {
++        Toggle(isOn: $isOn) {
++            VStack(alignment: .leading, spacing: 2) {
++                Text(PadPairingWords.option)
++                    .font(NX.body(14, .semibold))
++                    .foregroundStyle(.white.opacity(0.95))
++                Text(PadPairingWords.optionNote)
++                    .font(NX.body(12))
++                    .foregroundStyle(.white.opacity(0.55))
++                    .fixedSize(horizontal: false, vertical: true)
++            }
++        }
++        .toggleStyle(NeonToggleStyle())
++    }
++}
++
++/// Shown the first time the option is switched on: what a pad gives, what it costs and how it
++/// is made (§9), so nobody ends up with one they did not choose.
++struct PadPairingExplainer: View {
++    let turnOn: () -> Void
++    let notNow: () -> Void
++
++    var body: some View {
++        ZStack {
++            Color.black.ignoresSafeArea()
++            ScrollView {
++                VStack(alignment: .leading, spacing: 16) {
++                    Text("ONE-TIME PAD")
++                        .font(NX.label(22, .bold, relativeTo: .title))
++                        .tracking(2)
++                        .foregroundStyle(.white)
++                        .accessibilityAddTraits(.isHeader)
++                    Text("Random bytes that the two phones make together and pass to each other, screen to camera, while they are paired.")
++                        .font(NX.body(15))
++                        .foregroundStyle(.white.opacity(0.7))
++                        .fixedSize(horizontal: false, vertical: true)
++                    point("What it gives",
++                          "Short messages that need the pad to read. And voice keys that no longer rest on public-key maths, because pad bytes are mixed into them. Voice itself is not sent with the pad.")
++                    point("What it costs",
++                          "If either phone loses its pad, this link stops until you pair again in person or remove the pad. And nobody else, and no camera, may see either screen while the pad is made.")
++                    point("How",
++                          "Both of you switch this on. Keep the phones together after the first buzz. One tick per block; three strong ticks mean you have enough, about 30 seconds.")
++                    Button("TURN ON", action: turnOn)
++                        .buttonStyle(NXButtonStyle(kind: .gel))
++                        .padding(.top, 6)
++                    Button("NOT NOW", action: notNow)
++                        .buttonStyle(NXButtonStyle(kind: .glass))
++                }
++                .padding(.horizontal, 22)
++                .padding(.top, 28)
++                .padding(.bottom, 30)
++            }
++        }
++        .preferredColorScheme(.dark)
++    }
++
++    private func point(_ title: String, _ text: String) -> some View {
++        VStack(alignment: .leading, spacing: 6) {
++            Text(title.uppercased())
++                .font(NX.label(11, .semibold))
++                .tracking(1.5)
++                .foregroundStyle(NX.cyan.opacity(0.9))
++            Text(text)
++                .font(NX.body(15))
++                .foregroundStyle(.white.opacity(0.92))
++                .fixedSize(horizontal: false, vertical: true)
++        }
++        .padding(.horizontal, 14)
++        .padding(.vertical, 12)
++        .frame(maxWidth: .infinity, alignment: .leading)
++        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(white: 0.08)))
++        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.12), lineWidth: 1))
++    }
++}
++
++/// Under the safety code once the phones have parted: how many blocks were made and what they
++/// are enough for, or why none were; and the entropy pool's numbers in one small line.
++struct PadPairingResultLines: View {
++    let report: PadPairingReport
++    /// The engine holds an established pad for this contact.
++    let established: Bool
++
++    var body: some View {
++        if let result = PadPairingWords.result(report, established: established) {
++            VStack(alignment: .leading, spacing: 4) {
++                Text(result)
++                    .font(NX.body(13, .medium))
++                    .foregroundStyle(.white.opacity(0.9))
++                    .fixedSize(horizontal: false, vertical: true)
++                if let numbers = PadPairingWords.diagnostics(report) {
++                    Text(numbers)
++                        .font(.system(size: 10, design: .monospaced))
++                        .foregroundStyle(.white.opacity(0.4))
++                        .fixedSize(horizontal: false, vertical: true)
++                        .accessibilityHidden(true)
++                }
++            }
++        }
++    }
++}
++
++/// In the ring once the exchange is over: the code has done its work and gives way to the count.
++struct PadPairingBadge: View {
++    let blocks: Int
++
++    var body: some View {
++        VStack(spacing: 4) {
++            Text("\(blocks)")
++                .font(NX.display(56))
++                .foregroundStyle(.white)
++            Text(blocks == 1 ? "PAD BLOCK" : "PAD BLOCKS")
++                .font(NX.label(12, .semibold))
++                .tracking(2)
++                .foregroundStyle(.white.opacity(0.6))
++        }
++        .accessibilityElement(children: .ignore)
++        .accessibilityLabel("One-time pad: \(blocks) \(blocks == 1 ? "block" : "blocks")")
++    }
++}
+diff --git a/project.yml b/project.yml
+index 583cdd6..b99094d 100644
+--- a/project.yml
++++ b/project.yml
+@@ -83,6 +83,7 @@ targets:
+         UIBackgroundModes: [audio, push-to-talk, remote-notification]
+         NSMicrophoneUsageDescription: NXTPTT uses the microphone while you hold the talk button.
+         NSCameraUsageDescription: NXTPTT uses the camera to read the other phone's screen during the optical handshake, and to scan talk-group codes.
++        NSMotionUsageDescription: NXTPTT mixes motion-sensor noise into the randomness of a one-time pad while two phones are paired.
+         NSLocalNetworkUsageDescription: NXTPTT talks directly to nearby devices on your network, with no server in between.
+         NSBluetoothAlwaysUsageDescription: NXTPTT uses Bluetooth to talk to nearby phones when there is no network.
+         NSBonjourServices: [_eptt._udp, _chirp-ptt._tcp, _chirp-ptt._udp]
+-- 
+2.43.0
+
+
+From 468e5e807dacbdcd6718ee82f138d9935fde42bd Mon Sep 17 00:00:00 2001
+From: Coral-coder <dsthunder@gmail.com>
+Date: Tue, 1 Dec 2026 00:32:48 +0000
+Subject: [PATCH 2/2] WIP: pad image cleared on leaving; the exchange ends when
+ the app goes to the background
+
+---
+ App/iOS/UI/OrbitPairView.swift   | 30 +++++++++++++++++++++++++-----
+ App/iOS/UI/PadPairingPhase.swift |  6 ++++++
+ 2 files changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/App/iOS/UI/OrbitPairView.swift b/App/iOS/UI/OrbitPairView.swift
+index d29d583..39fd7e4 100644
+--- a/App/iOS/UI/OrbitPairView.swift
++++ b/App/iOS/UI/OrbitPairView.swift
+@@ -97,6 +97,9 @@ struct FacePairView: View {
+         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+             pairing.appResignedActive()
+         }
++        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
++            pairing.appEnteredBackground()
++        }
+         .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in
+             pairing.screenshotTaken()
+         }
+@@ -547,7 +550,7 @@ final class OrbitPairingSession: ObservableObject {
+         peerID = nil
+         addedPeer = false
+         slow = false
+-        padImage = nil
++        clearPadImage()
+         if padOption { startMotion() }
+     }
+ 
+@@ -628,7 +631,7 @@ final class OrbitPairingSession: ObservableObject {
+         }
+         lock.unlock()
+         if began {
+-            padImage = nil
++            clearPadImage()
+             padShowing = true
+             startPadTimer()
+         } else if start != nil {
+@@ -684,7 +687,7 @@ final class OrbitPairingSession: ObservableObject {
+             case .ended:
+                 stopPadTimer()
+                 padShowing = false
+-                padImage = nil
++                clearPadImage()
+                 lock.lock()
+                 let sensors = pad.wantsSensors
+                 lock.unlock()
+@@ -779,7 +782,13 @@ final class OrbitPairingSession: ObservableObject {
+         padShown += 1
+         deliver(pad.taint(cause, now: now))
+         lock.unlock()
+-        padImage = nil
++        clearPadImage()
++    }
++
++    /// Main thread: takes the pad picture off the screen. Says nothing when there is none, so
++    /// a screen without a pad phase is not redrawn for it.
++    private func clearPadImage() {
++        if padImage != nil { padImage = nil }
+     }
+ 
+     /// Main thread: a cause is gone. If none is left, the other phone's frames count again.
+@@ -802,6 +811,17 @@ final class OrbitPairingSession: ObservableObject {
+         releasePad()
+     }
+ 
++    /// Main thread: the app went to the background. Nobody is pairing any more: the exchange
++    /// ends as it does when the phones part, so the engine hears of it before the app sleeps
++    /// and no round is left in memory. Coming back shows what was made.
++    func appEnteredBackground() {
++        lock.lock()
++        padShown += 1
++        deliver(pad.leave(now: Self.now))
++        lock.unlock()
++        clearPadImage()
++    }
++
+     func screenshotTaken() {
+         taintPad(.screenshot)
+     }
+@@ -837,7 +857,7 @@ final class OrbitPairingSession: ObservableObject {
+         padShown += 1
+         deliver(pad.close(now: Self.now))
+         lock.unlock()
+-        padImage = nil
++        clearPadImage()
+     }
+ }
+ 
+diff --git a/App/iOS/UI/PadPairingPhase.swift b/App/iOS/UI/PadPairingPhase.swift
+index a289417..a9420dc 100644
+--- a/App/iOS/UI/PadPairingPhase.swift
++++ b/App/iOS/UI/PadPairingPhase.swift
+@@ -396,6 +396,12 @@ struct PadPairingPhase {
+         held = on
+     }
+ 
++    /// The app left the screen for the background: nobody is pairing any more. The exchange,
++    /// if one runs, ends as it does when the phones part; without one nothing changes.
++    mutating func leave(now: TimeInterval) -> [PadPairingEffect] {
++        finish(now: now)
++    }
++
+     /// The screen is going away: the exchange ends and the pool is wiped.
+     mutating func close(now: TimeInterval) -> [PadPairingEffect] {
+         let effects = finish(now: now)
+-- 
+2.43.0
+
