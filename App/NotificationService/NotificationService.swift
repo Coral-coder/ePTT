@@ -47,7 +47,15 @@ final class NotificationService: UNNotificationServiceExtension {
             }
             let quiet = RelayInbox.loadQuiet().holds(alert.sender)
             content.title = quiet ? "Call alert · Do Not Disturb" : "Call alert"
-            content.body = "\(alert.name) is trying to reach you" + (alert.text.map { ": \($0)" } ?? "")
+            if let pad = alert.pad {
+                // Its text is sealed with the pair's one-time pad (docs/PADLINK.md §8). The pad is
+                // out of this extension's reach, on purpose: the envelope is kept for the app,
+                // which opens it when it is on screen. Fixed words here, never the text.
+                RelayInbox.keepPadEnvelope(pad)
+                content.body = RelayInbox.padNotice(from: alert.name)
+            } else {
+                content.body = "\(alert.name) is trying to reach you" + (alert.text.map { ": \($0)" } ?? "")
+            }
             content.threadIdentifier = "call-alert"
             if quiet {
                 content.sound = nil
@@ -96,7 +104,14 @@ final class NotificationService: UNNotificationServiceExtension {
                 RelayInbox.markRelayed(packets, record: record)
                 let quiet = RelayInbox.loadQuiet().holds(alert.sender)
                 content.title = quiet ? "Call alert · Do Not Disturb" : "Call alert"
-                content.body = "\(alert.name) is trying to reach you" + (alert.text.map { ": \($0)" } ?? "")
+                if let pad = alert.pad {
+                    // Sealed with the one-time pad: kept for the app, announced in fixed words
+                    // (see above). The record is handled as for any call alert.
+                    RelayInbox.keepPadEnvelope(pad)
+                    content.body = RelayInbox.padNotice(from: alert.name)
+                } else {
+                    content.body = "\(alert.name) is trying to reach you" + (alert.text.map { ": \($0)" } ?? "")
+                }
                 if quiet {
                     content.sound = nil
                 } else if let sound = RelayInbox.writeCallAlertSound() {

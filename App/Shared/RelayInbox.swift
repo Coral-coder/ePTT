@@ -64,7 +64,7 @@ enum RelayInbox {
         // is worth restoring (the keys it goes with never leave this device); the folders and
         // files that matter are marked one by one below and don't count on this.
         excludeFromBackup(container)
-        for url in [soundsDirectory, heldDirectory, lastDataURL, lastInfoURL, ledgerURL, relayedURL].compactMap({ $0 }) {
+        for url in [soundsDirectory, heldDirectory, lastDataURL, lastInfoURL, ledgerURL, relayedURL, padEnvelopesURL].compactMap({ $0 }) {
             excludeFromBackup(url)
         }
     }
@@ -462,13 +462,20 @@ enum RelayInbox {
 
     /// A relayed call alert (a page, not audio): who sent it and any text. Nil if the payload
     /// isn't a call alert for us.
-    static func callAlert(in payload: Data, with sync: WatchSync) -> (name: String, text: String?, sender: SenderID)? {
+    ///
+    /// `pad`: the alert carries a text sealed with the pair's one-time pad (docs/PADLINK.md §8).
+    /// Only the protocol-2 layers were removed here; what is left is its inner envelope, which
+    /// the app alone can open. `text` is nil then, and whoever shows the alert must say "a
+    /// one-time-pad message", never show it as a bare page.
+    static func callAlert(in payload: Data, with sync: WatchSync)
+        -> (name: String, text: String?, sender: SenderID, pad: PadEnvelope?)? {
         guard let packets = try? Relay.decode(payload) else { return nil }
         return callAlert(packets: packets, with: sync)   // shielded; unshielded below
     }
 
     /// The same, for shielded packets (e.g. a call alert that arrived as a push).
-    static func callAlert(packets wire: [Data], with sync: WatchSync) -> (name: String, text: String?, sender: SenderID)? {
+    static func callAlert(packets wire: [Data], with sync: WatchSync)
+        -> (name: String, text: String?, sender: SenderID, pad: PadEnvelope?)? {
         guard let local = try? LocalIdentity(signingSeed: sync.signingSeed, keyAgreementSeed: sync.keyAgreementSeed)
         else { return nil }
         let packets = wire
@@ -477,10 +484,115 @@ enum RelayInbox {
             guard let inbound = sync.open(packet, processor: &processor),
                   case .callAlert(let alert) = inbound.message else { continue }
             if let keyID = inbound.openedKeyID, OneTimeKeyStore.isOneTime(keyID) { noteOneTimeKeyUsed(keyID) }
-            let name = sync.contacts.first { $0.senderID == inbound.header.senderID }?.name ?? alert.name
-            return (name, alert.text, inbound.header.senderID)
+            let contact = sync.contacts.first { $0.senderID == inbound.header.senderID }
+            let name = contact?.name ?? alert.name
+            var pad: PadEnvelope?
+            if let padText = alert.padText, let contact {
+                pad = PadEnvelope(channelID: inbound.channel.id.bytes, sender: contact.id.bytes,
+                                  messageID: inbound.header.messageID.bytes, timestamp: alert.timestamp,
+                                  padText: padText, received: Date(), slow: true)
+            }
+            return (name, alert.text, inbound.header.senderID, pad)
         }
         return nil
+    }
+
+    // MARK: - Pad-sealed texts kept for the app (docs/PADLINK.md §8, Delivery)
+
+    /// A text sealed with a one-time pad is opened only by the app, while it is on screen: the
+    /// pad is in the app's own container, and the opened text may exist nowhere but there.
+    /// Everything else that receives one (this extension, the app in the background or on Do
+    /// Not Disturb, the phone while the Apple Watch is in charge) removes the protocol-2 layers
+    /// and keeps this: the inner envelope. It is sealed bytes, safe to keep in the app group,
+    /// and the pad's own tag covers the channel, the sender, the message ID, the timestamp and
+    /// the text, so nothing in it can be altered without the app noticing.
+    struct PadEnvelope: Codable, Equatable {
+        /// The direct channel's ID (16 bytes).
+        var channelID: Data
+        /// The sender's identity ID (16 bytes).
+        var sender: Data
+        /// The packet's message ID (8 bytes).
+        var messageID: Data
+        /// The CALL_ALERT's own timestamp, in milliseconds: the send time the pad tag covers.
+        var timestamp: UInt64
+        /// pad_ref ‖ ct ‖ tag: 83 bytes.
+        var padText: Data
+        /// When it arrived on this phone, by this phone's clock.
+        var received: Date
+        /// It came by a path that may take up to a day (the relay, or a notification): the age
+        /// limit it was accepted under, and is held to once the pad has authenticated its time.
+        var slow: Bool
+
+        /// One message, however many copies of it arrive.
+        var key: String { (sender + messageID).base64EncodedString() }
+    }
+
+    /// The words of the notification for a pad-sealed text. Fixed: never a word of the text.
+    static func padNotice(from name: String) -> String {
+        "One-time-pad message from \(name). Open NXTPTT to read it."
+    }
+
+    /// At most this many are kept, the newest.
+    static let maxPadEnvelopes = 50
+
+    private static var padEnvelopesURL: URL? { container?.appendingPathComponent("pad-envelopes.json") }
+
+    /// The app and the notification extension both change the file: one at a time.
+    private static func withPadEnvelopeLock<T>(_ body: () -> T) -> T {
+        guard let path = container?.appendingPathComponent("pad-envelopes.lock").path else { return body() }
+        if !FileManager.default.fileExists(atPath: path) {
+            _ = FileManager.default.createFile(atPath: path, contents: nil)
+        }
+        guard let lock = FileHandle(forUpdatingAtPath: path) else { return body() }
+        defer { try? lock.close() }   // closing lets the lock go
+        _ = flock(lock.fileDescriptor, LOCK_EX)
+        return body()
+    }
+
+    private static func readPadEnvelopes() -> [PadEnvelope] {
+        guard let url = padEnvelopesURL, let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([PadEnvelope].self, from: data)) ?? []
+    }
+
+    private static func writePadEnvelopes(_ envelopes: [PadEnvelope]) {
+        guard let url = padEnvelopesURL else { return }
+        if envelopes.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(envelopes) else { return }
+        // Readable while the phone is locked (the extension adds to it then). Who wrote to
+        // whom, and when: out of backups, marked again because a replaced file loses the mark.
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        excludeFromBackup(url)
+    }
+
+    /// The kept envelopes, oldest first.
+    static func padEnvelopes() -> [PadEnvelope] {
+        withPadEnvelopeLock { readPadEnvelopes() }
+    }
+
+    /// Keeps an envelope for the app. False if this message is already kept (a second copy).
+    @discardableResult
+    static func keepPadEnvelope(_ envelope: PadEnvelope) -> Bool {
+        withPadEnvelopeLock {
+            var envelopes = readPadEnvelopes()
+            guard !envelopes.contains(where: { $0.key == envelope.key }) else { return false }
+            envelopes.append(envelope)
+            writePadEnvelopes(Array(envelopes.suffix(maxPadEnvelopes)))
+            return true
+        }
+    }
+
+    /// Removes the envelopes the app has dealt with, from the file as it is now: one that was
+    /// added since the app read it stays.
+    static func removePadEnvelopes(_ keys: Set<String>) {
+        guard !keys.isEmpty else { return }
+        withPadEnvelopeLock {
+            let envelopes = readPadEnvelopes()
+            let left = envelopes.filter { !keys.contains($0.key) }
+            if left.count != envelopes.count { writePadEnvelopes(left) }
+        }
     }
 
     /// The name on a relayed CARD message (contact details after face-to-face pairing), if that's

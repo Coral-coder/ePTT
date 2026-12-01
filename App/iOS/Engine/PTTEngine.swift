@@ -447,6 +447,7 @@ final class PTTEngine {
             for packet in RelayInbox.takePushed() { handleDatagram(packet, from: nil, relayed: true) }
             takeOneTimeKeysUsedElsewhere()
             retryJoins(loud: false)
+            openKeptPadTexts(cameToScreen: true)
         }
     }
 
@@ -534,6 +535,8 @@ final class PTTEngine {
             // background could keep two phones waking each other.
             if isForeground {
                 for contact in state.contacts { rekeyIfDue(contact, now: now) }
+                // One the notification extension kept while the app was already on screen.
+                openKeptPadTexts(cameToScreen: false)
             }
             if now.timeIntervalSince(lastRelayFetch) >= 60 {
                 fetchRelay()
@@ -1098,17 +1101,19 @@ final class PTTEngine {
         }
     }
 
-    private func deliverCallAlert(_ packet: Data, to contact: Contact) {
+    /// `what`: how the banners name it. A pad-sealed text goes down exactly these paths, as the
+    /// one packet it was sealed into (PADLINK.md §8): it is never sealed a second time.
+    private func deliverCallAlert(_ packet: Data, to contact: Contact, what: String = "Call alert") {
             if isLinked(contact.senderID) {
                 send(packet, to: [contact.senderID])
-                emit(.message("Call alert sent to \(contact.name)"))
+                emit(.message("\(what) sent to \(contact.name)"))
                 return
             }
             // Not connected: try their last known address, then a push notification (shows at
             // once, with the alert sound), falling back to the relay.
             sendToCandidates(packet, contact.reachability.candidates)
             guard let apns, contact.reachability.apnsDeviceToken != nil else {
-                relayCallAlert(packet, to: contact)
+                relayCallAlert(packet, to: contact, what: what)
                 return
             }
             guard let wire = shield(packet) else { return }
@@ -1116,18 +1121,19 @@ final class PTTEngine {
                 self?.queue.async {
                     guard let self else { return }
                     if let failure {
-                        self.relayCallAlert(packet, to: contact, pushFailure: failure)
+                        self.relayCallAlert(packet, to: contact, pushFailure: failure, what: what)
                     } else {
-                        self.emit(.message("Call alert sent to \(contact.name)"))
+                        self.emit(.message("\(what) sent to \(contact.name)"))
                     }
                 }
             }
     }
 
-    private func relayCallAlert(_ packet: Data, to contact: Contact, pushFailure: String? = nil) {
+    private func relayCallAlert(_ packet: Data, to contact: Contact, pushFailure: String? = nil,
+                                what: String = "Call alert") {
             guard let relay, state.settings.relayEnabled, let mailbox = contact.reachability.relayMailbox,
                   let payload = Relay.encode(packets: shieldAll([packet])) else {
-                emit(.message("Call alert to \(contact.name) may not arrive: "
+                emit(.message("\(what) to \(contact.name) may not arrive: "
                               + (pushFailure.map { "push \($0), and " } ?? "")
                               + "the iCloud relay isn't available"))
                 return
@@ -1138,10 +1144,10 @@ final class PTTEngine {
                     self?.queue.async {
                         self?.state.relayUploads[name] = Date().addingTimeInterval(Relay.lifetime)
                         self?.save()
-                        self?.emit(.message("Call alert sent to \(contact.name) via iCloud relay"))
+                        self?.emit(.message("\(what) sent to \(contact.name) via iCloud relay"))
                     }
                 } catch {
-                    self?.emit(.message("Call alert to \(contact.name) failed: \(error.localizedDescription)"))
+                    self?.emit(.message("\(what) to \(contact.name) failed: \(error.localizedDescription)"))
                 }
             }
     }
@@ -1305,6 +1311,10 @@ final class PTTEngine {
         // group invites) are still applied.
         if state.watchPrimary {
             switch inbound.message {
+            case .callAlert(let alert) where alert.padText != nil:
+                // A text sealed with the one-time pad is not for the watch, which does nothing
+                // with it: it is kept for this app whoever is in charge (PADLINK.md §8).
+                break
             case .hello, .burstStart, .voice, .burstEnd, .wake, .callAlert: return
             default: break
             }
@@ -1368,7 +1378,11 @@ final class PTTEngine {
             rx = r
             apply(floor.remoteBurstEnded(channel: r.channel.id, burst: burst), draining: true)
         case .callAlert(let alert):
-            if holds(sender) {
+            if let padText = alert.padText {
+                // Sealed with the pair's one-time pad: opened by `PadBook` alone, shown as a pad
+                // message alone. Never by the lines below, where it would look like a bare page.
+                receivePadText(padText, alert: alert, inbound: inbound, relayed: relayed)
+            } else if holds(sender) {
                 emit(.message("Call alert from \(contact(sender)?.name ?? alert.name) · held by Do Not Disturb"))
             } else {
                 // The name we know them by: the one in the alert is whatever the sender typed,
@@ -2765,6 +2779,7 @@ final class PTTEngine {
                 heldAutoplayPending = true
                 if isForeground { playHeld() }
             }
+            if !quiet { openKeptPadTexts(cameToScreen: false) }
         }
         publish()
     }
@@ -3888,6 +3903,201 @@ final class PTTEngine {
         return statuses
     }
 
+    // MARK: - One-time pad: sealed text (docs/PADLINK.md §8)
+
+    /// Seals `text` with a text cell of the contact's one-time pad and sends it as the text of
+    /// a call alert, or does neither. There is no other way for this text to go: if the pad
+    /// cannot seal it or the link cannot carry it, nothing is sent and the result says why.
+    /// The completion is called on the main thread.
+    func sendPadText(_ text: String, to id: IdentityID, completion: @escaping (PadSendResult) -> Void) {
+        queue.async { [self] in
+            let result = sealAndSendPadText(text, to: id)
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private func sealAndSendPadText(_ text: String, to id: IdentityID) -> PadSendResult {
+        // Everything that can stop it is asked BEFORE any pad is spent: nothing down to
+        // `sealText` changes anything on this phone.
+        let length = text.utf8.count
+        guard length > 0 else { return .empty }
+        guard length <= PadGeometry.maxTextBytes else { return .tooLong }   // never cut short
+        guard let contact = contact(id: id), let i = contactsBySender[contact.senderID],
+              let channel = directChannel(for: id), let session = channel.session else { return .failed }
+        guard var book = vault.book(for: id), book.counts.freshTextCells > 0 else { return .noCells }
+        // The link has to be able to carry it: a post-quantum epoch to send under (they drop a
+        // call alert under epoch 0), pad-seeded if the pad is established (§7.3 rule 2), and a
+        // key of theirs to seal the protocol-2 envelope to (a one-time key that is still good,
+        // else their signed prekey: what `sealTarget` will take).
+        var probe = contact
+        guard session.isQuantumSafe, session.sendEpoch >= 1, channel.keys.epoch >= 1, !padHolds(id),
+              contact.reachability.prekey != nil || probe.takeOneTimeKey() != nil else {
+            rekeyIfDue(contact)
+            return .linkNotReady
+        }
+        // And there has to be a way to them: the live link, a push, or their relay mailbox.
+        guard isLinked(contact.senderID)
+                || (apns != nil && contact.reachability.apnsDeviceToken != nil)
+                || (relay != nil && state.settings.relayEnabled && contact.reachability.relayMailbox != nil) else {
+            return .noRoute
+        }
+
+        // The message ID and the send time are fixed here: the pad's tag covers both, and the
+        // packet below carries exactly these.
+        let messageID = MessageID.random(), timestamp = currentTimestamp()
+        let padText: Data
+        do {
+            padText = try book.sealText(text, channelID: channel.id, senderID: identity.id, messageID: messageID,
+                                        timestamp: timestamp)
+        } catch PadError.emptyText {
+            return .empty
+        } catch PadError.textTooLong {
+            return .tooLong
+        } catch PadError.noFreshTextCell {
+            return .noCells
+        } catch {
+            return .failed
+        }
+        // PAD FILE: the cell is spent on disk before anything made with it exists outside this
+        // function. If that fails, what was sealed is thrown away here and nothing is sent.
+        guard vault.commit(book, for: id) else { return .failed }
+
+        // Inside protocol 2, not instead of it: the same envelope as a typed text, sealed to
+        // one of their keys, with the pad text in place of the text. Built once.
+        let alert = CallAlert(name: state.settings.displayName, timestamp: timestamp, padText: padText)
+        guard let target = sealTarget(forContactAt: i),
+              let plaintext = try? alert.encoded(sealingTextFor: target, channelID: channel.id, messageID: messageID),
+              let packet = try? builder.seal(.callAlert, plaintext: plaintext, keys: channel.keys, messageID: messageID) else {
+            save()
+            return .failed   // the cell is gone; the text was not sent, and is not sent another way
+        }
+        save()   // one of their one-time keys was used up
+        // The one packet, down whichever path reaches them; only the shield differs per copy.
+        deliverCallAlert(packet, to: contact, what: "One-time-pad message")
+        return .sent
+    }
+
+    /// Messages (sender and message ID) already opened, or found unopenable, in this run: a
+    /// later copy of one is dropped without a word.
+    private var padSeen: [String] = []
+
+    private func notePadSeen(_ key: String) {
+        padSeen.append(key)
+        if padSeen.count > 200 { padSeen.removeFirst(padSeen.count - 200) }
+    }
+
+    /// A CALL_ALERT whose text is sealed with the pad (PADLINK.md §8, Delivery). On screen it
+    /// is opened now. In every other case (the app in the background, Do Not Disturb, the
+    /// Apple Watch in charge) its inner envelope is kept for when the app comes to the screen,
+    /// and it is announced in fixed words.
+    private func receivePadText(_ padText: Data, alert: CallAlert, inbound: InboundPacket, relayed: Bool) {
+        let sender = inbound.header.senderID
+        guard inbound.channel.kind == .direct, let contact = contact(sender) else { return }
+        let envelope = RelayInbox.PadEnvelope(channelID: inbound.channel.id.bytes, sender: contact.id.bytes,
+                                              messageID: inbound.header.messageID.bytes, timestamp: alert.timestamp,
+                                              padText: padText, received: Date(), slow: relayed)
+        guard !padSeen.contains(envelope.key) else { return }
+        let quiet = holds(sender)
+        if isForeground, !quiet, !state.watchPrimary, openPadEnvelope(envelope, live: true) == .done { return }
+        // Kept. (Also one that could not be dealt with just now: the pad file would not take
+        // the write, or cannot be read in this run.) A second copy is not announced again.
+        guard RelayInbox.keepPadEnvelope(envelope) else { return }
+        diskCache = nil
+        if quiet { emit(.message("One-time-pad message from \(contact.name) · held by Do Not Disturb")) }
+        let name = contact.name
+        DispatchQueue.main.async {
+            guard UIApplication.shared.applicationState != .active else { return }
+            let content = UNMutableNotificationContent()
+            content.title = quiet ? "Call alert · Do Not Disturb" : "Call alert"
+            content.body = RelayInbox.padNotice(from: name)   // fixed words, never the text
+            content.threadIdentifier = "call-alert"
+            if !quiet { content.sound = .default }
+            UNUserNotificationCenter.current().add(
+                UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        }
+        publish()
+    }
+
+    private enum PadOpening {
+        /// Dealt with: shown, shown as unopenable, or dropped. The envelope is not needed again.
+        case done
+        /// Not now (the pad file cannot be read in this run, or would not take the write): the
+        /// envelope is kept, and nothing has changed.
+        case later
+    }
+
+    /// Opens one pad-sealed text (PADLINK.md §8, Receiver). `live`: it arrived just now, with
+    /// the app on screen, and gets the call alert's sound.
+    ///
+    ///   - The tag verifies and the text is well-formed: the cell is spent, the pad file is
+    ///     written, and only then is the text put on screen, labelled as a one-time-pad
+    ///     message because of that check and nothing else.
+    ///   - The cell was already spent here: a second copy. Dropped without a word.
+    ///   - Anything else, no pad at all included: shown as a one-time-pad message that could
+    ///     not be opened, so that two phones whose pads have drifted apart find out.
+    private func openPadEnvelope(_ envelope: RelayInbox.PadEnvelope, live: Bool) -> PadOpening {
+        guard let channelID = try? ChannelID(bytes: envelope.channelID),
+              let senderID = try? IdentityID(bytes: envelope.sender),
+              let messageID = try? MessageID(bytes: envelope.messageID),
+              let contact = contact(id: senderID), directChannel(for: senderID)?.id == channelID else {
+            return .done   // from nobody this phone knows (any more)
+        }
+        if padSeen.contains(envelope.key) { return .done }
+        if vault.isUnavailable(senderID) { return .later }
+        var text: String?
+        if var book = vault.book(for: senderID) {
+            switch book.openText(envelope.padText, channelID: channelID, senderID: senderID, messageID: messageID,
+                                 timestamp: envelope.timestamp) {
+            case .duplicate:
+                notePadSeen(envelope.key)
+                return .done
+            case .opened(let opened):
+                // The cell is spent (zeroed) on disk before the text is shown: after a crash the
+                // same message must not open a second time.
+                guard vault.commit(book, for: senderID) else { return .later }
+                // The call alert's age limit, applied to the send time now that the pad has
+                // authenticated it: the limit it arrived under, measured when it arrived. Too old
+                // (or from the future): not shown as opened. The cell stays spent.
+                let age = envelope.received.timeIntervalSince1970 - Double(envelope.timestamp) / 1000
+                let limit = envelope.slow ? Relay.lifetime : ReplayGuard.maxClockSkew
+                if age <= max(limit, ReplayGuard.maxClockSkew), -age <= ReplayGuard.maxClockSkew { text = opened }
+            case .failed:
+                break
+            }
+        }
+        notePadSeen(envelope.key)
+        padMessages.append(PadMessage(id: messageID.bytes.hex, from: senderID, name: contact.name, text: text,
+                                      sent: Date(timeIntervalSince1970: Double(envelope.timestamp) / 1000)))
+        if padMessages.count > 50 { padMessages.removeFirst(padMessages.count - 50) }
+        if live {
+            // The page's own sound. If a notification is posted too (the app is just leaving
+            // the screen), it has the fixed words.
+            audioOrNotify(.callAlert, title: "Call alert", body: RelayInbox.padNotice(from: contact.name))
+        }
+        publish()
+        return .done
+    }
+
+    /// Opens the pad-sealed texts that were kept (by the notification extension, or by this
+    /// app while it was not on screen), now that it is. `cameToScreen`: the app has just come
+    /// to the screen, and every kept text is opened, one from a contact held by Do Not
+    /// Disturb included (reading is no disturbance; it makes no sound). Otherwise those wait.
+    private func openKeptPadTexts(cameToScreen: Bool) {
+        guard isForeground, !state.watchPrimary else { return }
+        let kept = RelayInbox.padEnvelopes()
+        guard !kept.isEmpty else { return }
+        var done: Set<String> = []
+        for envelope in kept {
+            if !cameToScreen, let sender = try? IdentityID(bytes: envelope.sender), holds(sender.senderID) { continue }
+            if openPadEnvelope(envelope, live: false) == .done { done.insert(envelope.key) }
+        }
+        guard !done.isEmpty else { return }
+        // Taken out of the file as it is now: one added meanwhile stays.
+        RelayInbox.removePadEnvelopes(done)
+        diskCache = nil
+        publish()
+    }
+
     // MARK: - Face-to-face pairing
 
     /// Our signed card for Orbit face-to-face pairing: keys, name, push tokens, addresses, relay
@@ -4181,6 +4391,8 @@ final class PTTEngine {
                 fetchRelay()
                 quietChanged()
                 if heldAutoplayPending, !isQuiet { playHeld() }
+                // Pad-sealed texts that arrived while the app was not on screen (PADLINK.md §8).
+                openKeptPadTexts(cameToScreen: true)
                 // Said every time the app comes up, for as long as it is true.
                 if !kemWorks { emit(.message(PTTEngine.selfTestFailed)) }
             }
@@ -4654,14 +4866,16 @@ final class PTTEngine {
 
     /// Held messages and the replayable one live in files; publish() runs often, on the audio
     /// queue, so read them at most every couple of seconds.
-    private var diskCache: (at: Date, held: [RelayInbox.Held], replay: RelayInbox.LastReceived?)?
+    private var diskCache: (at: Date, held: [RelayInbox.Held], replay: RelayInbox.LastReceived?, padWaiting: Int)?
 
-    private func diskInfo() -> (held: [RelayInbox.Held], replay: RelayInbox.LastReceived?) {
-        if let cache = diskCache, Date().timeIntervalSince(cache.at) < 2 { return (cache.held, cache.replay) }
+    private func diskInfo() -> (held: [RelayInbox.Held], replay: RelayInbox.LastReceived?, padWaiting: Int) {
+        if let cache = diskCache, Date().timeIntervalSince(cache.at) < 2 { return (cache.held, cache.replay, cache.padWaiting) }
         let held = RelayInbox.heldMessages()
         let replay = RelayInbox.replayableInfo()
-        diskCache = (Date(), held, replay)
-        return (held, replay)
+        // Pad-sealed texts kept for when the app is on screen: how many, never what.
+        let padWaiting = RelayInbox.padEnvelopes().count
+        diskCache = (Date(), held, replay, padWaiting)
+        return (held, replay, padWaiting)
     }
 
     private func publish() {
@@ -4712,6 +4926,7 @@ final class PTTEngine {
         snapshot.blocked = state.blocked
         snapshot.pad = padStatuses()
         snapshot.padMessages = padMessages
+        snapshot.padWaiting = disk.padWaiting
         if let last = disk.replay {
             snapshot.replayable = ReplayableInfo(talker: last.talker, seconds: last.seconds, date: last.date)
         }
