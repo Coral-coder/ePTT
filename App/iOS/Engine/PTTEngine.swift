@@ -58,6 +58,61 @@ struct EngineSnapshot {
     var linkLog: [IdentityID: [String]] = [:]
     /// Contacts who reset our secure link from their side: how often, and when last.
     var linkResets: [IdentityID: LinkResets] = [:]
+    /// One-time pads (docs/PADLINK.md), by contact: flags and counts, never pad bytes. A
+    /// contact that is not here has no pad.
+    var pad: [IdentityID: PadStatus] = [:]
+    /// Pad-sealed texts that were opened (or could not be), not yet dismissed, oldest first.
+    /// In memory only.
+    var padMessages: [PadMessage] = []
+    /// Pad-sealed texts kept but not opened yet: they are opened when the app is on screen.
+    var padWaiting = 0
+}
+
+/// What the UI may know about one contact's one-time pad. No secrets.
+struct PadStatus: Equatable {
+    /// This phone holds pad blocks for the contact.
+    var hasPad = false
+    /// The contact is flagged as having a pad, but no readable pad is on this phone.
+    var lost = false
+    /// docs/PADLINK.md §7.3: the link starts and restarts only through the pad.
+    var established = false
+    /// The session is pad-seeded (§7.1).
+    var seeded = false
+    /// Blocks held.
+    var blocks = 0
+    /// Fresh link cells this phone may still take: restarts it can start.
+    var restartsLeft = 0
+    /// Fresh text cells this phone may still take: pad texts it can send.
+    var messagesLeft = 0
+    /// Restarts without the pad from their phone that were refused, and when last.
+    var refusedRestarts = 0
+    var refusedAt: Date?
+    /// We hold no pad, but they sent pad fields: their phone still has one.
+    var peerHoldsPad = false
+    /// When the first block was stored.
+    var made: Date?
+}
+
+/// One pad-sealed text that was opened, or could not be. Kept in memory only: never logged,
+/// written to disk, put in a notification or sent to the Apple Watch.
+struct PadMessage: Identifiable, Equatable {
+    /// The message ID as hex.
+    let id: String
+    let from: IdentityID
+    let name: String
+    /// Nil when it could not be opened.
+    let text: String?
+    /// The send time (authenticated by the pad when `text` is not nil).
+    let sent: Date
+}
+
+/// What became of a pad text the user asked to send. Anything but `sent`: nothing left the phone.
+enum PadSendResult: Equatable { case sent, tooLong, empty, noCells, linkNotReady, noRoute, failed }
+
+/// Where an optical pad exchange starts for a contact (docs/PADLINK.md §5.2 rule 1, §5.1 floor).
+struct PadExchangeStart: Equatable {
+    let startRound: UInt16
+    let floor: UInt16
 }
 
 struct JoinRequest: Identifiable, Equatable {
@@ -127,6 +182,8 @@ final class PTTEngine {
 
     private let identity: LocalIdentity
     private var state: PersistedState
+    /// The one-time pads (docs/PADLINK.md §6.1). Only this queue reads or writes them.
+    private let vault: PadVault
     /// Session prekeys for forward secrecy. A class so the packet processor can read the
     /// current store through a closure without capturing `self` during init.
     private final class PrekeyBox {
@@ -264,6 +321,9 @@ final class PTTEngine {
     init() {
         identity = IdentityKeychain.loadOrCreate()
         state = Store.load()
+        // Pads are loaded once, here. Before the phone's first unlock neither our keys nor our
+        // state can be read, and then the vault only looks: it makes and deletes nothing.
+        vault = PadVault(mayCreate: !IdentityKeychain.unavailable && !Store.readFailed)
         let box = prekeys
         processor = PacketProcessor(local: identity, agreement: identity.keyAgreement(prekeys: { box.store },
                                                                                       oneTimeKeys: { box.oneTime }))
@@ -2393,6 +2453,10 @@ final class PTTEngine {
         state.settings.priorityContacts.removeAll { $0 == id }
         state.peerQuiet.removeAll { $0.id == id }
         state.linkResets.removeAll { $0.id == id }
+        // Their one-time pad goes with them (PADLINK.md §6.5), and so does what was read with it.
+        vault.delete(for: id)
+        state.pads.removeAll { $0.id == id }
+        padMessages.removeAll { $0.from == id }
         lagging[id] = nil
         offersAnswered[id] = nil
         acceptOnDisk[id] = nil
@@ -3111,6 +3175,176 @@ final class PTTEngine {
     private func inboxTags(at date: Date = Date()) -> [String] {
         guard let mailbox = state.relayMailbox else { return [] }
         return Relay.inboxTags(master: mailbox, peers: state.contacts.map(\.id), at: date)
+    }
+
+    // MARK: - One-time pad: keeping it (docs/PADLINK.md §5, §6)
+
+    /// Opened pad texts, oldest first, until dismissed. Memory only.
+    private var padMessages: [PadMessage] = []
+
+    private func padRecord(_ id: IdentityID) -> PadRecord? { state.pads.first { $0.id == id } }
+
+    /// §7.3: this contact's link is held to the pad. Kept with the contact until the pad is
+    /// removed, also when the pad file itself is lost.
+    private func isEstablished(_ id: IdentityID) -> Bool { padRecord(id)?.established ?? false }
+
+    /// Changes the contact's pad record, making it first if there is none. The caller saves.
+    private func updatePadRecord(_ id: IdentityID, _ change: (inout PadRecord) -> Void) {
+        if let r = state.pads.firstIndex(where: { $0.id == id }) {
+            change(&state.pads[r])
+        } else {
+            var record = PadRecord(id: id)
+            change(&record)
+            state.pads.append(record)
+        }
+    }
+
+    /// The pairing screen is about to exchange pad with this contact: where the exchange
+    /// starts. Nil when it must not run: the contact is unknown or blocked, or their pad file
+    /// is there but cannot be read (it is never written over), or pads cannot be made in this
+    /// run, or every block index has been used.
+    func padBegin(with id: IdentityID, completion: @escaping (PadExchangeStart?) -> Void) {
+        queue.async { [self] in
+            var start: PadExchangeStart?
+            defer {
+                let answer = start
+                DispatchQueue.main.async { completion(answer) }
+            }
+            guard contact(id: id) != nil, !isBlocked(id), !vault.isUnavailable(id) else { return }
+            if let book = vault.book(for: id) {
+                // The round is the smallest even index above every block this pad ever held;
+                // the floor is the lowest block still held (the round itself if none is).
+                guard let round = book.nextRound else { return }
+                start = PadExchangeStart(startRound: round, floor: book.lowestIndex ?? round)
+            } else if vault.newBook(local: identity.id, peer: id) != nil {
+                start = PadExchangeStart(startRound: 0, floor: 0)
+            }
+        }
+    }
+
+    /// Stores a block the two phones just made. True only when the block is in the pad file
+    /// on disk; the pairing screen shows its digest to the other phone after that and not
+    /// before (§5.2 rule 5). An index is never written twice. If the write fails the pad in
+    /// memory is as it was, and the block does not exist.
+    func padStore(block index: UInt16, bytes: Data, with id: IdentityID, completion: @escaping (Bool) -> Void) {
+        queue.async { [self] in
+            var stored = false
+            defer {
+                let answer = stored
+                DispatchQueue.main.async { completion(answer) }
+            }
+            guard contact(id: id) != nil, !isBlocked(id), !vault.isUnavailable(id),
+                  var book = vault.book(for: id) ?? vault.newBook(local: identity.id, peer: id),
+                  book.store(block: index, bytes: bytes), vault.commit(book, for: id) else { return }
+            stored = true
+            if padRecord(id)?.hasPad != true {
+                // The first block: from here on, a missing pad file means the pad was lost.
+                updatePadRecord(id) { record in
+                    record.hasPad = true
+                    record.made = record.made ?? Date()
+                    record.peerHoldsPad = false
+                }
+                _ = saveNow()
+            } else {
+                publish()
+            }
+        }
+    }
+
+    /// The other phone showed a digest of its stored block equal to ours: this phone may send
+    /// with its half of the block (§5.3). If the write is lost the block only receives.
+    func padMarkSendUsable(block index: UInt16, with id: IdentityID) {
+        queue.async { [self] in
+            guard var book = vault.book(for: id), book.markSendUsable(index), vault.commit(book, for: id) else { return }
+            publish()
+        }
+    }
+
+    /// The other phone showed a different digest: this phone never sends with the block.
+    func padMarkDead(block index: UInt16, with id: IdentityID) {
+        queue.async { [self] in
+            guard var book = vault.book(for: id), book.markDead(index), vault.commit(book, for: id) else { return }
+            publish()
+        }
+    }
+
+    /// The other phone no longer holds any block below `floor` (it lost its pad and started
+    /// again): ours below it are deleted, since nothing made with them could be opened (§5.2
+    /// rule 6).
+    func padDrop(below floor: UInt16, with id: IdentityID) {
+        queue.async { [self] in
+            guard var book = vault.book(for: id), book.dropBlocks(below: floor) > 0, vault.commit(book, for: id) else { return }
+            publish()
+        }
+    }
+
+    /// The pairing screen is done with this contact (the phones parted, or it closed).
+    func padExchangeEnded(with id: IdentityID) {
+        queue.async { [self] in
+            guard contact(id: id) != nil else { return }
+            // §7.3: established once this phone holds four link cells it can still take.
+            if let book = vault.book(for: id), book.canEstablish, !isEstablished(id) {
+                updatePadRecord(id) { $0.established = true }
+                _ = saveNow()
+            }
+            publish()
+        }
+    }
+
+    /// Takes an opened pad text off the screen. It was in memory only, so it is gone.
+    func dismissPadMessage(_ id: String) {
+        queue.async { [self] in
+            padMessages.removeAll { $0.id == id }
+            publish()
+        }
+    }
+
+    /// Contact page › Remove one-time pad (§6.5): the pad file is deleted, and "has a pad" and
+    /// "established" are cleared on this phone. The session keeps running as it is.
+    ///
+    /// The other phone is not told (§9). It still holds its pad and stays established: it
+    /// refuses a restart of ours that comes without the pad and counts it for its contact
+    /// page, and its own pad offers reach us with fields we can no longer check, which is
+    /// how this phone learns that "their phone still holds a one-time pad for this link".
+    /// Ordinary rekeys of a link that is already pad-seeded keep working. Once the link needs
+    /// a restart it stops, until the two pair again in person or the pad is removed there too.
+    func removePad(with id: IdentityID) {
+        queue.async { [self] in
+            // A file that cannot be deleted leaves everything as it is: the link stays held
+            // to the pad rather than coming off it with pad bytes still on the phone.
+            guard vault.delete(for: id) else {
+                emit(.message("The one-time pad couldn't be removed. Try again."))
+                return
+            }
+            state.pads.removeAll { $0.id == id }
+            save()
+        }
+    }
+
+    /// What the screens may know about each contact's pad.
+    private func padStatuses() -> [IdentityID: PadStatus] {
+        var statuses: [IdentityID: PadStatus] = [:]
+        for contact in state.contacts {
+            let record = padRecord(contact.id), book = vault.book(for: contact.id)
+            guard record != nil || book != nil || vault.isUnavailable(contact.id) else { continue }
+            let counts = book?.counts ?? PadCounts()
+            var status = PadStatus()
+            status.hasPad = counts.blocks > 0
+            // Flagged, and nothing readable here: lost. (A file that cannot be read in this
+            // run counts: it is not used either.)
+            status.lost = !status.hasPad && ((record?.hasPad ?? false) || vault.isUnavailable(contact.id))
+            status.established = record?.established ?? false
+            status.seeded = directChannel(for: contact.id)?.session?.isPadSeeded ?? false
+            status.blocks = counts.blocks
+            status.restartsLeft = counts.freshLinkCells
+            status.messagesLeft = counts.freshTextCells
+            status.refusedRestarts = record?.refusedRestarts ?? 0
+            status.refusedAt = record?.refusedAt
+            status.peerHoldsPad = !status.hasPad && (record?.peerHoldsPad ?? false)
+            status.made = record?.made
+            statuses[contact.id] = status
+        }
+        return statuses
     }
 
     // MARK: - Face-to-face pairing
@@ -3922,6 +4156,8 @@ final class PTTEngine {
         }
         snapshot.peerQuiet = Dictionary(state.peerQuiet.map { ($0.id, $0.breaksThrough) }, uniquingKeysWith: { a, _ in a })
         snapshot.blocked = state.blocked
+        snapshot.pad = padStatuses()
+        snapshot.padMessages = padMessages
         if let last = disk.replay {
             snapshot.replayable = ReplayableInfo(talker: last.talker, seconds: last.seconds, date: last.date)
         }

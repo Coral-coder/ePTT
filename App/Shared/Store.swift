@@ -158,6 +158,61 @@ struct PersistedState: Codable {
     /// Contacts who reset our secure link from their side: how often, and when last. Shown on
     /// their page, and the last date limits how soon another reset of theirs is accepted.
     var linkResets: [LinkResets] = []
+    /// Contacts with a one-time pad (docs/PADLINK.md): what may be known about it outside the
+    /// pad file. Flags, dates and counts only; never a pad byte.
+    var pads: [PadRecord] = []
+}
+
+/// What this phone remembers about a contact's one-time pad outside the pad file
+/// (docs/PADLINK.md §6.1, §7.3). Nothing here is secret: the pad's bytes, cells and keys live
+/// in the pad file alone, which is in no backup and is not shared with the Apple Watch or the
+/// notification extension. This record is what still says "this link is held to the pad" when
+/// that file is gone.
+struct PadRecord: Codable, Equatable {
+    var id: IdentityID
+    /// A first block was stored for this contact. Cleared only by removing the pad or the
+    /// contact: set with no readable pad file, the pad was lost (reinstall, restore).
+    var hasPad = false
+    /// §7.3: from now on this link starts and restarts only through the pad, and carries
+    /// nothing until the pad is mixed into its keys. Stays set when the pad file is lost.
+    var established = false
+    /// Restarts without the pad that this contact's phone asked for and this phone refused
+    /// (often the only sign that their phone lost its pad), and when the last one came.
+    var refusedRestarts = 0
+    var refusedAt: Date?
+    /// We hold no pad, but their phone sent pad fields: it still has one for this link.
+    var peerHoldsPad = false
+    /// When the first block was stored.
+    var made: Date?
+    /// §7.2, the phone whose identity sorts higher: it starts the first mix itself only if
+    /// the link is still not pad-seeded at this time (60 seconds after it could have started).
+    var firstMixAfter: Date?
+    /// §7.2: a pad offer from an epoch past 0 was made. It is not made again by itself; the
+    /// next pairing, a valid pad tag from them, or a reset by hand lets it be tried again.
+    var mixTried = false
+    /// §7.3 rule 5: when this phone last restarted the link by itself.
+    var lastAutoRestart: Date?
+
+    init(id: IdentityID) { self.id = id }
+}
+
+extension PadRecord {
+    /// Only the contact has to be readable. A flag that does not decode keeps its default,
+    /// and a record is never dropped whole for one bad field: losing `established` would
+    /// quietly take the link off the pad.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(IdentityID.self, forKey: .id)
+        hasPad = (try? c.decodeIfPresent(Bool.self, forKey: .hasPad)) ?? false
+        established = (try? c.decodeIfPresent(Bool.self, forKey: .established)) ?? false
+        refusedRestarts = (try? c.decodeIfPresent(Int.self, forKey: .refusedRestarts)) ?? 0
+        refusedAt = try? c.decodeIfPresent(Date.self, forKey: .refusedAt)
+        peerHoldsPad = (try? c.decodeIfPresent(Bool.self, forKey: .peerHoldsPad)) ?? false
+        made = try? c.decodeIfPresent(Date.self, forKey: .made)
+        firstMixAfter = try? c.decodeIfPresent(Date.self, forKey: .firstMixAfter)
+        mixTried = (try? c.decodeIfPresent(Bool.self, forKey: .mixTried)) ?? false
+        lastAutoRestart = try? c.decodeIfPresent(Date.self, forKey: .lastAutoRestart)
+    }
 }
 
 struct PeerQuiet: Codable, Equatable {
@@ -338,6 +393,7 @@ extension PersistedState {
         leftGroups = (try? c.decodeIfPresent([ChannelID].self, forKey: .leftGroups)) ?? []
         blocked = (try? c.decodeIfPresent(Lossy<BlockedPerson>.self, forKey: .blocked))?.items ?? []
         linkResets = (try? c.decodeIfPresent(Lossy<LinkResets>.self, forKey: .linkResets))?.items ?? []
+        pads = (try? c.decodeIfPresent(Lossy<PadRecord>.self, forKey: .pads))?.items ?? []
     }
 }
 
