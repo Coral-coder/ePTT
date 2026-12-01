@@ -261,6 +261,8 @@ final class PTTEngine {
         /// Members left out because our session with them isn't post-quantum yet (or we have no
         /// key of theirs to seal to). Nothing is sent to them, not even through the relay.
         var unsecured: [String] = []
+        /// Those of `unsecured` whose link is held back until the one-time pad is mixed in.
+        var padHeld: Set<String> = []
     }
     private var tx: Transmission?
     /// Channel requested from our UI while we wait for PushToTalk to grant the transmission.
@@ -416,6 +418,9 @@ final class PTTEngine {
             // Nearby (Bluetooth / peer-to-peer Wi-Fi) runs only on screen: `resume` starts it.
             transport.onCandidatesChanged = { [weak self] _ in self?.announceReachability() }
             applyTransportSettings()
+            // Before anything can be sent or answered: every pad in step with its session
+            // (PADLINK.md §6.3, "at launch").
+            for contact in state.contacts { reconcilePad(contact.id) }
             transport.start()
             startHousekeeping()
             syncInbox()
@@ -522,6 +527,9 @@ final class PTTEngine {
                 if session != before { state.channels[i].apply(session: session); expired = true }
             }
             if expired { save() }
+            // An offer that just expired may have held a link cell of a one-time pad, and a pad
+            // write that failed earlier is tried again (PADLINK.md §6.3).
+            tidyPads()
             // Rekeys start only on screen: a rekey wakes the other phone, and one started from the
             // background could keep two phones waking each other.
             if isForeground {
@@ -742,6 +750,7 @@ final class PTTEngine {
             var targets: [SealTarget] = []
             var secured: [IdentityID] = []
             var unsecured: [String] = []
+            var padHeld: Set<String> = []
             var reasons: [String] = []
             for member in channel.members {
                 guard let i = contactsBySender[member.senderID] else { continue }
@@ -750,6 +759,7 @@ final class PTTEngine {
                     secured.append(member)
                 } else {
                     unsecured.append(state.contacts[i].name)
+                    if padHolds(state.contacts[i].id) { padHeld.insert(state.contacts[i].name) }
                     let reason = securingReason(state.contacts[i])
                     reasons.append(reason)
                     noteLink(state.contacts[i].id, "press: can't send yet, \(reason)")
@@ -781,6 +791,7 @@ final class PTTEngine {
             var t = Transmission(channel: channel, burst: burst, burstKey: outgoing.burstKey, startPacket: packet,
                                  backlog: BurstBacklog(burst: burst))
             t.unsecured = unsecured
+            t.padHeld = padHeld
             t.backlog.append(packet)
             tx = t
             for member in channel.members {
@@ -1055,6 +1066,15 @@ final class PTTEngine {
                                        : PTTEngine.selfTestFailed))
                 return
             }
+            // Nor to a contact whose pad is established while the pad is not yet mixed into the
+            // session: until then this link is treated as epoch 0 is (PADLINK.md §7.3 rule 2).
+            guard !padHolds(contact.id) else {
+                noteLink(contact.id, "call alert: can't send yet, \(securingReason(contact))")
+                rekeyIfDue(contact)
+                let what = (text ?? "").isEmpty ? "call alert" : "text"
+                emit(.message("Securing the link with \(contact.name) with the one-time pad. Send the \(what) again once that is done."))
+                return
+            }
             let alert = CallAlert(name: state.settings.displayName, timestamp: currentTimestamp(), text: text)
             let messageID = MessageID.random()
             let plaintext: Data
@@ -1207,6 +1227,8 @@ final class PTTEngine {
         if inbound.channel.kind == .direct, let i = channelIndex[inbound.channel.id],
            var session = state.channels[i].session {
             let wasSending = session.sendEpoch, hadHeard = session.heardEpoch
+            // (False for every contact without an established one-time pad.)
+            let wasPadHeld = self.contact(sender).map { padHolds($0.id) } ?? false
             // They sealed this under a newer epoch of our session: they hold it, so we switch to it.
             session.peerUsed(epoch: epoch)
             // The newest post-quantum epoch they were heard under: its keys are kept while it
@@ -1219,7 +1241,10 @@ final class PTTEngine {
                 save()
             }
             if session.sendEpoch != wasSending {
-                if wasSending == 0, let contact = self.contact(sender) { sessionSecured(with: contact) }
+                // Also when this is what made the link pad-seeded: what waited for the pad goes now.
+                if let contact = self.contact(sender), wasSending == 0 || (wasPadHeld && !padHolds(contact.id)) {
+                    sessionSecured(with: contact)
+                }
                 noteLink(state.channels[i].members.first, "confirmed: sending under epoch \(session.sendEpoch)")
             }
             // Epoch 0 never changes: whoever learns one static key holds it for good. So once we
@@ -1390,6 +1415,10 @@ final class PTTEngine {
     /// prekey — never their static key.
     private func sealTarget(forContactAt i: Int) -> SealTarget? {
         let contact = state.contacts[i]
+        // A contact whose one-time pad is established gets nothing with content until the pad is
+        // mixed into the session, exactly as nothing is sealed under epoch 0 (PADLINK.md §7.3
+        // rule 2). Every burst and every sealed text comes through here.
+        guard !padHolds(contact.id) else { return nil }
         guard let session = directChannel(for: contact.id)?.session, session.isQuantumSafe,
               let epoch = session.keys(forEpoch: session.sendEpoch), epoch.epoch >= 1 else { return nil }
         let oneTime = state.contacts[i].takeOneTimeKey()
@@ -1474,6 +1503,13 @@ final class PTTEngine {
         }
         // ML-KEM failed its self-test on this device: no exchange is started.
         guard kemWorks else { return }
+        // A contact whose one-time pad is established, on a session the pad is not mixed into
+        // (a first mix, or any start from epoch 0): the only offer this phone makes is one made
+        // with a link cell of the pad (PADLINK.md §7.2, §7.3 rule 1). Never the code below.
+        if isEstablished(contact.id), !session.isPadSeeded {
+            padRekey(contact, at: i, now: now)
+            return
+        }
         let due = !session.isQuantumSafe || now.timeIntervalSince(session.epochStarted) > PTTEngine.rekeyInterval
         guard due || session.hasPendingOffer else { return }
         // From the background only on a live link: anything else wakes their phone by push.
@@ -1526,6 +1562,32 @@ final class PTTEngine {
                             + "\(answered.count) answered in the last minute")
             return
         }
+        // Padlink (PADLINK.md §7.1, Responder). The offer already answered was dealt with by
+        // `isRepeat`: it gets its stored accept again further down, and nothing here looks at
+        // it. For any other offer, in this order and before anything may replace the session:
+        //   - pad fields are checked against the pad: the cell they name must be a fresh link
+        //     cell of theirs above every one accepted before, and the tag must verify. If not,
+        //     the offer is ignored, and nothing has changed (a forged reference burns no pad);
+        //   - without pad fields, a contact whose pad is established is answered only where
+        //     §7.3 rule 1 allows it (`padAllowsPlainOffer`).
+        var padCell: PadLinkCell?
+        if !isRepeat {
+            if offer.padRef != nil || offer.padTag != nil {
+                guard let cell = verifiedPadCell(of: offer, from: contact, channelID: channelID) else { return }
+                padCell = cell
+                // A pad tag of theirs verified: that establishes the pad on this phone (§7.3),
+                // whatever becomes of the offer, and lets a first mix be tried again (§7.2).
+                if !isEstablished(contact.id) || padRecord(contact.id)?.mixTried == true {
+                    establish(contact.id)
+                    updatePadRecord(contact.id) { $0.mixTried = false }
+                    save()
+                    guard let current = state.channels[i].session else { return }
+                    session = current   // rule 3 may have dropped a pending offer of ours
+                }
+            } else if isEstablished(contact.id) {
+                guard padAllowsPlainOffer(offer, session: session, from: contact, channelID: channelID, now: now) else { return }
+            }
+        }
         if offer.baseEpoch == 0, session.epoch > 0, !isRepeat {
             // An offer from the classical epoch while we're past it: only a genuine restart (they
             // lost or reset their side) may take us back, and only if they signed it. Epoch 0 is
@@ -1543,7 +1605,10 @@ final class PTTEngine {
             // One that comes sooner waits here and is answered when the time is up. It can't be
             // left to their re-sends: an offer goes out by push and relay only once, so with our
             // app in the background nothing would bring it again.
-            if let last = state.linkResets.first(where: { $0.id == contact.id })?.last {
+            // (A restart whose pad tag verified is not held to this: the limit is there because a
+            // signature is all that speaks for a restart without pad, while one with pad spends a
+            // link cell of theirs that can never be used again, so it cannot be repeated.)
+            if padCell == nil, let last = state.linkResets.first(where: { $0.id == contact.id })?.last {
                 let since = now.timeIntervalSince(last)
                 guard since < 0 || since > PTTEngine.peerRestartInterval else {
                     let minutes = Int(since / 60), every = Int(PTTEngine.peerRestartInterval / 60)
@@ -1570,7 +1635,8 @@ final class PTTEngine {
             emit(.message("\(contact.name) reset your secure link"))
         }
         let before = state.channels[i]
-        let result = try? session.receive(offer: offer, channelID: channelID, localID: identity.id, peerID: contact.id)
+        let result = try? session.receive(offer: offer, channelID: channelID, localID: identity.id, peerID: contact.id,
+                                          padCell: padCell, established: isEstablished(contact.id))
         noteLink(contact.id, "offer \(offer.offerID.bytes.prefix(2).hex) received (base \(offer.baseEpoch), we're at "
                  + "\(state.channels[i].session?.epoch ?? 0)): " + (result.map { r -> String in
                      if case .reply = r { return "answering" } else { return "ignored" } } ?? "failed"))
@@ -1594,6 +1660,15 @@ final class PTTEngine {
             }
             acceptOnDisk[contact.id] = offer.offerID
         }
+        // Padlink, the order of writes (PADLINK.md §6.3): the session is on disk; now the link
+        // cell this answer consumed is zeroed in the pad file (and a cell reserved for an offer
+        // of ours that this answer replaced); only then is the accept sent. If the pad file
+        // cannot be written, nothing is sent: their offer comes again, and the same stored
+        // accept goes out once the write has worked. (No pad involved: nothing to do, true.)
+        guard reconcilePad(contact.id) else {
+            noteLink(contact.id, "couldn't save the one-time pad: not answering yet (their offer comes again)")
+            return
+        }
         deliverRekey(packets, relayKey: "accept-\(offer.offerID)", to: contact)
         log.info("Rekeyed a session (responder) to epoch \(session.epoch)")
     }
@@ -1603,8 +1678,15 @@ final class PTTEngine {
               let i = channelIndex[directChannel(for: contact.id)?.id ?? .random()],
               var session = state.channels[i].session else { return }
         let wasClassical = session.epoch == 0
+        // Padlink (PADLINK.md §7.1, Initiator, on the accept): an offer made with a link cell is
+        // completed only by an accept whose tag verifies under that cell, which the session
+        // checks before anything else touches the accept. The cell is still in the pad file,
+        // reserved for this offer. (No pad offer pending: nil and false, which is protocol 2.)
+        let wasPadOffer = session.hasPendingPadOffer, wasPadHeld = padHolds(contact.id)
+        let padCell = wasPadOffer ? session.pendingOfferID.flatMap { vault.book(for: contact.id)?.reservedLinkCell(for: $0) } : nil
         let done = (try? session.receive(accept: accept, channelID: state.channels[i].id, localID: identity.id,
-                                         peerID: contact.id)) == true
+                                         peerID: contact.id, padCell: padCell,
+                                         established: isEstablished(contact.id))) == true
         noteLink(contact.id, "accept for offer \(accept.offerID.bytes.prefix(2).hex) received: "
                  + (done ? "now at epoch \(session.epoch)" : "doesn't match our pending offer (\(session.hasPendingOffer ? "have one" : "none"))"))
         guard done else { return }
@@ -1619,15 +1701,425 @@ final class PTTEngine {
             return
         }
         lastOfferSent[state.channels[i].id] = nil
+        if wasPadOffer {
+            padOfferOnDisk[contact.id] = nil
+            // Their tag on the accept verified, which establishes the pad as well (§7.3).
+            establish(contact.id)
+            updatePadRecord(contact.id) { record in
+                record.mixTried = false
+                record.firstMixAfter = nil
+            }
+            save()
+            // The order of writes (§6.3): the session is on disk; now the link cell is zeroed in
+            // the pad file, so the mask that went into the new root exists nowhere any more.
+            // Until that write has worked nothing with content goes out (`padHolds`), and the new
+            // epoch is not confirmed to them; housekeeping tries again and then does both.
+            guard reconcilePad(contact.id) else {
+                noteLink(contact.id, "couldn't save the one-time pad: holding the new keys back until it is saved")
+                return
+            }
+        }
         log.info("Rekeyed a session (initiator) to epoch \(session.epoch)")
         // Sealed under the new epoch: confirms it to them (by every path, relay included: until
         // it arrives they can't send to us), and carries fresh one-time keys.
         confirmEpoch(to: contact, force: true)
         topUpOneTimeKeys(for: contact, theyHold: nil)
         // The first post-quantum epoch after a start or restart: the group invites that waited
-        // for it go out now. A later rekey changes nothing for them.
-        if wasClassical { sessionSecured(with: contact) }
+        // for it go out now. A later rekey changes nothing for them. (Nor does one that only now
+        // made the link pad-seeded: what waited for the pad goes out too.)
+        if wasClassical || (wasPadHeld && !padHolds(contact.id)) { sessionSecured(with: contact) }
         publish()
+    }
+
+    // MARK: - One-time pad: in the link (docs/PADLINK.md §6.3, §7)
+    //
+    // Fail closed. For a contact whose pad is established, the link starts and restarts only
+    // through the pad, and carries nothing until the pad is mixed into its keys. Where a write
+    // that has to come first fails, nothing is sent; where the pad is used up, lost or
+    // unreadable, the link waits. There is no path back to an exchange without the pad short
+    // of removing the pad by hand.
+
+    /// How long the phone whose identity sorts higher waits before it starts the first mix
+    /// itself (§7.2): the lower one starts at once, and two offers at once would cost a cell.
+    static let padFirstMixWait: TimeInterval = 60
+    /// §7.3 rule 5: this phone restarts an established link by itself at most this often.
+    static let padAutoRestartInterval: TimeInterval = 24 * 3600
+
+    /// Contacts whose pad file is behind their session: a write §6.3 asks for has failed.
+    /// Nothing with content goes to them until it has worked; housekeeping tries again.
+    private var padUntidy: Set<IdentityID> = []
+    /// The pending pad offer that is known to be on disk with its session, per contact. An
+    /// offer is sent only once it is: a relaunch that had forgotten it could not complete the
+    /// answer, and the link cell it took would be wasted on both phones.
+    private var padOfferOnDisk: [IdentityID: MessageID] = [:]
+    /// The last restart without pad that was refused, per contact: its re-sends count once.
+    private var lastRefusedRestart: [IdentityID: MessageID] = [:]
+
+    /// §7.3 rule 2: this contact's pad is established and the pad is not (yet, or no longer
+    /// provably) what the session's keys rest on. Then nothing with content goes to them, as
+    /// under epoch 0: no voice, call alert, text, one-time keys or group key. False for every
+    /// contact without an established pad.
+    private func padHolds(_ id: IdentityID) -> Bool {
+        guard isEstablished(id) else { return false }
+        if padUntidy.contains(id) { return true }
+        return !(directChannel(for: id)?.session?.isPadSeeded ?? false)
+    }
+
+    private func directIndex(for id: IdentityID) -> Int? {
+        state.channels.firstIndex { $0.kind == .direct && $0.members == [id] }
+    }
+
+    /// The contact's pad becomes established on this phone (§7.3): it holds four link cells it
+    /// can still take, or a pad tag of theirs verified. Does nothing if it already is. The
+    /// caller saves.
+    ///
+    /// Rule 3: a pending offer of ours without pad is discarded with it. The rule names the one
+    /// from epoch 0; here it is any such offer from an epoch that is not pad-seeded, because
+    /// rule 1 no longer lets this phone send or complete any of them.
+    private func establish(_ id: IdentityID) {
+        guard !isEstablished(id) else { return }
+        updatePadRecord(id) { $0.established = true }
+        if let i = directIndex(for: id), var session = state.channels[i].session,
+           session.hasPendingOffer, !session.hasPendingPadOffer, !session.isPadSeeded {
+            session.dropPendingOffer()
+            state.channels[i].apply(session: session)
+            lastOfferSent[state.channels[i].id] = nil
+        }
+        noteLink(id, "one-time pad established: from now on this link starts and restarts only with the pad")
+    }
+
+    /// Brings the contact's pad file in step with its session (PADLINK.md §6.3). Run at
+    /// launch, after every change of the session, and before anything is sent that the pad
+    /// file has to be ahead of:
+    ///
+    ///   - the link cell of theirs named by the session's stored accept is spent if it is not;
+    ///   - a link cell of ours still reserved for an offer the session no longer holds is
+    ///     spent (its offer key has tagged a message, or may have);
+    ///   - a pending pad offer whose reserved cell the pad can no longer produce is dropped.
+    ///
+    /// It always works from the session in `state`, so it runs only once a new session has
+    /// been put there, and never between reserving a cell and making its offer.
+    ///
+    /// False when the pad file had to be written and could not be (or cannot be read in this
+    /// run while the session's last answer was to a pad offer): the caller then sends nothing
+    /// that the write had to precede. True when there is nothing to do, as for every contact
+    /// without a pad.
+    @discardableResult
+    private func reconcilePad(_ id: IdentityID) -> Bool {
+        guard let i = directIndex(for: id), var session = state.channels[i].session else { return true }
+        guard var book = vault.book(for: id) else {
+            padUntidy.remove(id)
+            // Unreadable in this run: nothing is decided, and nothing is sent on its account.
+            if vault.isUnavailable(id) { return session.answeredPadRef == nil }
+            // No pad at all (never made, removed, or lost): a pending pad offer's cell is gone.
+            if session.hasPendingPadOffer { dropPadOffer(of: &session, at: i, for: id, why: "its link cell is gone") }
+            return true
+        }
+        let before = book
+        // (Not for an answer the session already held when this pad was made: that reference
+        // names a cell of an earlier pad, see `PadRecord.answeredBefore`.)
+        if let ref = session.answeredPadRef, session.answeredOfferID != padRecord(id)?.answeredBefore {
+            book.spendPeerLinkCell(ref)
+        }
+        if let held = book.reservation, held.offerID != session.pendingOfferID {
+            book.spendReserved(offerID: held.offerID)
+        }
+        if book != before {
+            guard vault.commit(book, for: id) else {
+                padUntidy.insert(id)
+                return false
+            }
+        }
+        padUntidy.remove(id)
+        if session.hasPendingPadOffer, session.pendingOfferID.flatMap({ book.reservedLinkCell(for: $0) }) == nil {
+            dropPadOffer(of: &session, at: i, for: id, why: "its link cell is gone")
+        }
+        return true
+    }
+
+    private func dropPadOffer(of session: inout PairSession, at i: Int, for id: IdentityID, why: String) {
+        session.dropPendingOffer()
+        state.channels[i].apply(session: session)
+        padOfferOnDisk[id] = nil
+        save()
+        noteLink(id, "dropped our pending pad offer: \(why)")
+    }
+
+    /// Housekeeping: every pad in step with its session again (an offer may just have
+    /// expired), and for a contact where an earlier pad write had failed and now worked, what
+    /// `handleRekeyAccept` held back until the link cell was zeroed on disk.
+    private func tidyPads() {
+        for id in Set(vault.contacts).union(padUntidy) {
+            let wasUntidy = padUntidy.contains(id)
+            guard reconcilePad(id), wasUntidy, let contact = contact(id: id) else { continue }
+            noteLink(id, "the one-time pad is saved")
+            if let session = directChannel(for: id)?.session, session.sendEpoch == session.epoch, session.epoch >= 1 {
+                confirmEpoch(to: contact, force: true)
+                topUpOneTimeKeys(for: contact, theyHold: nil)
+                sessionSecured(with: contact)
+            }
+        }
+    }
+
+    /// §7.2, first mix: the pad is established, a link cell is there and the session is not
+    /// pad-seeded. The phone whose identity sorts lower offers at once. The higher one only
+    /// if the link is still not pad-seeded a minute from now: the time is kept with the
+    /// contact (`rekeyIfDue` goes by it, also after a suspension or a relaunch), and a timer
+    /// brings the offer when it is up and the app is still running.
+    private func startFirstMix(with contact: Contact) {
+        let id = contact.id
+        guard let i = directIndex(for: id), let session = state.channels[i].session,
+              !session.isPadSeeded, !session.hasPendingPadOffer,
+              (vault.book(for: id)?.counts.freshLinkCells ?? 0) > 0 else {
+            publish()
+            return
+        }
+        if PadBook.isLow(local: identity.id, peer: id) {
+            updatePadRecord(id) { $0.firstMixAfter = nil }
+            lastOfferSent[state.channels[i].id] = nil
+            save()
+            rekeyIfDue(contact)
+        } else {
+            updatePadRecord(id) { $0.firstMixAfter = Date().addingTimeInterval(PTTEngine.padFirstMixWait) }
+            save()
+            queue.asyncAfter(deadline: .now() + PTTEngine.padFirstMixWait + 0.5) { [weak self] in
+                guard let self, let contact = self.contact(id: id) else { return }
+                self.rekeyIfDue(contact)
+            }
+        }
+    }
+
+    /// `rekeyIfDue` for a contact whose pad is established and whose session is not
+    /// pad-seeded (and is confirmed: `sendEpoch == epoch`). Sends a pad offer or nothing.
+    ///
+    /// A new offer, in this order (PADLINK.md §6.2, §6.3): an offer ID is chosen and a link
+    /// cell reserved for it; the pad file is written (if that fails there is no offer); the
+    /// session makes the offer and its tag with the cell; the session is written; only then
+    /// is the offer sent. A re-send touches no pad. With no link cell left, or no readable
+    /// pad, nothing is sent: the link waits for a pairing, for the other phone's offer, or
+    /// for the pad to be removed.
+    private func padRekey(_ contact: Contact, at i: Int, now: Date) {
+        let id = contact.id, channelID = state.channels[i].id
+        // From the background only on a live link, as for any rekey.
+        guard isForeground || isLinked(contact.senderID) else { return }
+        // In step first: a cell left reserved by an offer the session lost is spent here, not
+        // handed to a second offer (one key, one message).
+        guard reconcilePad(id), var session = state.channels[i].session else { return }
+        // Rule 3, for state that still holds such an offer (`establish` drops it otherwise).
+        if session.hasPendingOffer, !session.hasPendingPadOffer {
+            session.dropPendingOffer()
+            state.channels[i].apply(session: session)
+            lastOfferSent[channelID] = nil
+            save()
+        }
+        let resend = session.hasPendingPadOffer && session.pendingOfferBaseEpoch == session.epoch
+        if !resend {
+            let record = padRecord(id)
+            // The higher phone's minute (first mix).
+            if let after = record?.firstMixAfter, now < after { return }
+            // §7.2: a pad offer from an epoch past 0 is not made again by itself.
+            if session.epoch >= 1, record?.mixTried == true { return }
+        }
+        let every = isLinked(contact.senderID) ? PTTEngine.offerResend : 60
+        guard now.timeIntervalSince(lastOfferSent[channelID] ?? .distantPast) >= every else { return }
+
+        var offer: PQOffer
+        if resend {
+            guard let pending = try? session.offer(now: now) else { return }
+            offer = pending
+        } else {
+            guard var book = vault.book(for: id) else {
+                noteLinkQuietly(id, kind: "pad", vault.isUnavailable(id)
+                                ? "the one-time pad can't be read right now: no key exchange is started"
+                                : "the one-time pad is no longer on this phone: the link can't be secured (pair again in person, or remove the pad)")
+                return
+            }
+            let offerID = MessageID.random()
+            guard let cell = book.reserveLinkCell(for: offerID) else {
+                noteLinkQuietly(id, kind: "pad", "pad used up: no link cell left to secure the link with (pair again in person)")
+                return
+            }
+            // PAD FILE: the reservation, before the cell's offer key tags anything.
+            guard vault.commit(book, for: id) else {
+                noteLinkQuietly(id, kind: "padwrite", "couldn't save the one-time pad: no offer made")
+                return
+            }
+            guard let made = try? session.padOffer(offerID: offerID, cell: cell, channelID: channelID, localID: identity.id,
+                                                   peerID: id, now: now), made.offerID == offerID else {
+                reconcilePad(id)   // the reservation has no offer: its cell is spent, never offered again
+                return
+            }
+            offer = made
+            state.channels[i].apply(session: session)
+            updatePadRecord(id) { record in
+                record.firstMixAfter = nil
+                if made.baseEpoch >= 1 { record.mixTried = true }
+            }
+        }
+        // From the classical epoch: signed as well, as every restart is. The pad fields are not
+        // under the signature; their own tag binds them.
+        if offer.baseEpoch == 0 { try? offer.signRestart(by: identity, channelID: channelID) }
+        guard let keys = session.channelKeys(channelID: channelID, epoch: offer.baseEpoch),
+              let packets = try? builder.sealFragmented(.pqOffer, plaintext: offer.encoded, keys: keys) else { return }
+        lastOfferSent[channelID] = now
+        // SESSION FILE: the pending offer, before it is sent.
+        if padOfferOnDisk[id] != offer.offerID {
+            guard saveNow() else {
+                noteLink(id, "couldn't save the pending pad offer: not sent yet")
+                return
+            }
+            padOfferOnDisk[id] = offer.offerID
+        }
+        noteLink(id, "pad offer \(offer.offerID.bytes.prefix(2).hex) sent, base epoch \(offer.baseEpoch), link cell "
+                 + "\(offer.padRef?.description ?? "?")" + (isLinked(contact.senderID) ? " (live)" : " (addresses, push, relay)"))
+        deliverRekey(packets, relayKey: "offer-\(offer.offerID)", to: contact)
+    }
+
+    /// PADLINK.md §7.1, Responder, step 2: the link cell of theirs that an offer with pad
+    /// fields names, if the offer's tag verifies under it. Nil, and nothing has changed, in
+    /// every other case: half a pair of fields, no pad here, a block this phone does not
+    /// hold, a cell already spent or not above the highest one accepted from them, a wrong tag.
+    private func verifiedPadCell(of offer: PQOffer, from contact: Contact, channelID: ChannelID) -> PadLinkCell? {
+        let id = contact.id
+        guard let pad = offer.padFields else {
+            noteLinkQuietly(id, kind: "padoffer", "ignored their offer: half a pad reference")
+            return nil
+        }
+        guard let book = vault.book(for: id) else {
+            // They sent pad fields and this phone holds no pad for them: their phone still has
+            // one (§9). Said on the contact page; the offer cannot be answered.
+            if !vault.isUnavailable(id), padRecord(id)?.peerHoldsPad != true {
+                updatePadRecord(id) { $0.peerHoldsPad = true }
+                save()
+            }
+            noteLinkQuietly(id, kind: "padoffer", "ignored their offer: it was made with a one-time pad this phone "
+                            + (vault.isUnavailable(id) ? "can't read right now" : "doesn't hold"))
+            return nil
+        }
+        guard let cell = book.peerLinkCell(pad.ref),
+              PairSession.padOfferVerifies(offer, cell: cell, channelID: channelID, localID: identity.id, peerID: id) else {
+            noteLinkQuietly(id, kind: "padoffer", "ignored their offer: link cell \(pad.ref) is not usable here, or its tag doesn't verify")
+            return nil
+        }
+        return cell
+    }
+
+    /// PADLINK.md §7.3 rule 1, for a new offer WITHOUT pad fields from a contact whose pad is
+    /// established: whether it may go on to the session at all.
+    ///
+    ///   - From the session's own epoch, if the session is pad-seeded there: an ordinary rekey
+    ///     of a link that already rests on the pad. Yes.
+    ///   - From the epoch before an answer of ours that they have not confirmed (protocol 2's
+    ///     step-back, epoch 1 or later): the session decides. It never undoes a pad-mixed
+    ///     epoch for an offer without pad, and answers only if the epoch it steps back to is
+    ///     pad-seeded.
+    ///   - Anything else, epoch 0 always: no. In particular this is where a restart without
+    ///     the pad stops, before it can replace the session. Such a restart (signed, while we
+    ///     are past epoch 0) is counted, with its date, for the contact page: it is what their
+    ///     phone sends once it has lost its pad.
+    private func padAllowsPlainOffer(_ offer: PQOffer, session: PairSession, from contact: Contact,
+                                     channelID: ChannelID, now: Date) -> Bool {
+        if offer.baseEpoch == session.epoch, session.isPadSeeded { return true }
+        if offer.baseEpoch >= 1, offer.baseEpoch &+ 1 == session.epoch, session.sendEpoch < session.epoch { return true }
+        let id = contact.id
+        if offer.baseEpoch == 0, session.epoch > 0, lastRefusedRestart[id] != offer.offerID,
+           offer.hasValidRestartSignature(from: contact.identity, channelID: channelID) {
+            lastRefusedRestart[id] = offer.offerID
+            updatePadRecord(id) { record in
+                record.refusedRestarts += 1
+                record.refusedAt = now
+            }
+            save()
+            noteLink(id, "refused their restart: it came without the one-time pad (\(padRecord(id)?.refusedRestarts ?? 1) so far)")
+        } else {
+            noteLinkQuietly(id, kind: "padless", "ignored their offer from epoch \(offer.baseEpoch): "
+                            + "this link takes only offers made with the one-time pad")
+        }
+        return false
+    }
+
+    /// PADLINK.md §7.3 rules 4 to 6: whether this phone may start its session with an
+    /// established contact over and send a restart. Asked before the session is replaced.
+    ///
+    ///   - Rule 4: not while it holds an unconfirmed answer to a pad offer of theirs (a reset
+    ///     by hand sends that answer again), and not when all it would replace is its own
+    ///     pending pad offer from epoch 0 (which is kept, and sent again).
+    ///   - Rule 6: not without a link cell it can still take. "Pad used up."
+    ///   - Rule 5: by itself at most once in 24 hours, and never with the last link cell,
+    ///     which is left for a reset by hand.
+    private func padAllowsRestart(of contact: Contact, at i: Int, byUser: Bool) -> Bool {
+        let id = contact.id
+        if let session = state.channels[i].session {
+            if session.answeredPadRef != nil, session.sendEpoch < session.epoch {
+                noteLink(id, "not starting over: our answer to their pad offer is not confirmed yet"
+                         + (byUser ? " (sent again)" : ""))
+                if byUser {
+                    resendAccept(to: contact, at: i)
+                    emit(.message("Still securing the link with \(contact.name). The answer to their phone was sent again."))
+                }
+                return false
+            }
+            if session.epoch == 0, session.hasPendingPadOffer {
+                noteLink(id, "not starting over: a restart with the one-time pad is already waiting for their answer"
+                         + (byUser ? " (sent again)" : ""))
+                if byUser {
+                    lastOfferSent[state.channels[i].id] = nil
+                    rekeyIfDue(contact)
+                    emit(.message("Already restarting the link with \(contact.name). Waiting for their phone to answer."))
+                }
+                return false
+            }
+        }
+        let book = vault.book(for: id)
+        let cells = book?.counts.freshLinkCells ?? 0
+        guard cells > 0 else {
+            noteLink(id, "not starting over: " + (book == nil ? "the one-time pad is not on this phone" : "pad used up, no link cell left"))
+            if byUser {
+                emit(.message(book == nil
+                    ? "The one-time pad for this link is no longer on this phone, so it can't restart the link. Pair again in person, or remove the pad."
+                    : "Pad used up: this phone can't restart the link. Pair again in person to refill it."))
+            }
+            return false
+        }
+        if !byUser {
+            guard cells > 1 else {
+                noteLinkQuietly(id, kind: "padrestart", "not starting over by itself: the last link cell is kept for a reset by hand")
+                return false
+            }
+            if let last = padRecord(id)?.lastAutoRestart {
+                // (A date in the future means the clock was set back since: that doesn't lock it.)
+                let since = Date().timeIntervalSince(last)
+                guard since < 0 || since > PTTEngine.padAutoRestartInterval else {
+                    noteLinkQuietly(id, kind: "padrestart", "not starting over by itself: it did so less than a day ago")
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /// Sends the stored answer to the offer this session last answered once more, by every
+    /// path. The session gives its stored accept only in reply to the offer it answers, and
+    /// for that offer looks at nothing but the ID (`PairSession.receive(offer:)`, step 1): so
+    /// it is asked with an offer that carries the ID and nothing else of the original.
+    /// Nothing changes in the session, and the accept (its pad tag included) is the same one.
+    private func resendAccept(to contact: Contact, at i: Int) {
+        guard var session = state.channels[i].session, let offerID = session.answeredOfferID, session.epoch >= 1 else { return }
+        let channelID = state.channels[i].id
+        let again = PQOffer(offerID: offerID, baseEpoch: session.epoch - 1, timestamp: currentTimestamp(),
+                            kemPublicKey: Data(count: PQKEM.publicKeyLength), dhPublicKey: Data(count: 32))
+        guard let result = try? session.receive(offer: again, channelID: channelID, localID: identity.id, peerID: contact.id),
+              case .reply(let accept) = result, session == state.channels[i].session,
+              let stored = try? PQAccept(decoding: accept), stored.offerID == offerID,
+              let keys = session.channelKeys(channelID: channelID, epoch: stored.baseEpoch),
+              let packets = try? builder.sealFragmented(.pqAccept, plaintext: accept, keys: keys) else { return }
+        // The same order as for a first send: the answer on disk, then the pad file, then the wire.
+        if acceptOnDisk[contact.id] != offerID {
+            guard saveNow() else { return }
+            acceptOnDisk[contact.id] = offerID
+        }
+        guard reconcilePad(contact.id) else { return }
+        deliverRekey(packets, relayKey: "accept-\(offerID)-\(currentTimestamp())", to: contact)
     }
 
     // MARK: - Starting a session over
@@ -1645,9 +2137,22 @@ final class PTTEngine {
         // Already started over and waiting for their answer: give our offer time to reach them
         // (a new one would make the answer to the old one useless).
         if !force, offerNow, let current = state.channels[i].session, current.epoch == 0, current.hasPendingOffer { return }
+        // A contact whose one-time pad is established: a restart of ours costs a link cell and
+        // is refused here, BEFORE the session is replaced, whenever §7.3 rules 4 to 6 say so. A
+        // phone that may not send a restart keeps the session it has. (`offerNow` false is us
+        // answering their restart, which their pad tag has already paid for.)
+        let padPaid = offerNow && isEstablished(contact.id)
+        if padPaid, !padAllowsRestart(of: contact, at: i, byUser: force) { return }
         guard force || !offerNow || Date().timeIntervalSince(lastRestart[contact.id] ?? .distantPast) > 60,
               let fresh = try? Channel.direct(local: identity, peer: contact.identity, name: state.channels[i].name).session
         else { return }
+        if padPaid {
+            updatePadRecord(contact.id) { record in
+                if !force { record.lastAutoRestart = Date() }
+                record.firstMixAfter = nil   // a restart is offered at once, by whichever phone restarts
+            }
+        }
+        padOfferOnDisk[contact.id] = nil
         lastRestart[contact.id] = Date()
         state.channels[i].apply(session: fresh)
         lastOfferSent[state.channels[i].id] = nil
@@ -1658,6 +2163,9 @@ final class PTTEngine {
         // fresh ones come after the new exchange.
         if let c = contactsBySender[contact.senderID] { state.contacts[c].dropOneTimeKeys() }
         save()
+        // The session that went may have held a pending pad offer: its link cell is spent now
+        // (PADLINK.md §6.3, "after any change of session").
+        reconcilePad(contact.id)
         noteLink(contact.id, "starting over: \(reason)")
         if offerNow { rekeyIfDue(contact) }
     }
@@ -1793,6 +2301,7 @@ final class PTTEngine {
     /// Why we can't send to a contact right now, in words.
     private func securingReason(_ contact: Contact) -> String {
         guard let session = directChannel(for: contact.id)?.session else { return "no session" }
+        if padHolds(contact.id) { return "securing the link with the one-time pad" }
         if session.epoch > session.sendEpoch { return "waiting for \(contact.name) to confirm the new keys" }
         if !session.isQuantumSafe {
             if !kemWorks { return "the encryption self-test failed on this device" }
@@ -1868,7 +2377,8 @@ final class PTTEngine {
         guard !state.watchPrimary,
               Date().timeIntervalSince(lastOneTimeKeysSent[contact.id] ?? .distantPast) > 30,
               let channel = directChannel(for: contact.id),
-              channel.session?.isQuantumSafe == true, channel.keys.epoch >= 1 else { return }
+              channel.session?.isQuantumSafe == true, channel.keys.epoch >= 1,
+              !padHolds(contact.id) else { return }
         let held = theyHold ?? prekeys.oneTime.outstanding(for: contact.id)
         guard held < OneTimeKeyStore.lowWater else { return }
         let keys = prekeys.oneTime.issue(to: contact.id, count: OneTimeKeyStore.target - held)
@@ -2457,6 +2967,9 @@ final class PTTEngine {
         vault.delete(for: id)
         state.pads.removeAll { $0.id == id }
         padMessages.removeAll { $0.from == id }
+        padUntidy.remove(id)
+        padOfferOnDisk[id] = nil
+        lastRefusedRestart[id] = nil
         lagging[id] = nil
         offersAnswered[id] = nil
         acceptOnDisk[id] = nil
@@ -2568,7 +3081,7 @@ final class PTTEngine {
                 // under the static keys, and they'd drop it anyway. A member we have no such
                 // link with yet hears it when they next invite us (`refuseLeftGroup`).
                 guard let contact = self.contact(id: member), let direct = self.directChannel(for: member),
-                      direct.keys.epoch >= 1,
+                      direct.keys.epoch >= 1, !padHolds(member),
                       let packet = try? builder.seal(.groupLeave, plaintext: leave.encoded, keys: direct.keys) else { continue }
                 sendAnyway(packet, to: contact)
             }
@@ -2587,7 +3100,7 @@ final class PTTEngine {
         noteLink(inviter.id, "ignored an invite to a group we left")
         let key = id.bytes.hex + inviter.id.bytes.hex
         guard Date().timeIntervalSince(lastLeaveReply[key] ?? .distantPast) > 3600,
-              let direct = directChannel(for: inviter.id), direct.keys.epoch >= 1 else { return }
+              let direct = directChannel(for: inviter.id), direct.keys.epoch >= 1, !padHolds(inviter.id) else { return }
         lastLeaveReply[key] = Date()
         let leave = GroupLeave(timestamp: currentTimestamp(), groupID: id)
         guard let packet = try? builder.seal(.groupLeave, plaintext: leave.encoded, keys: direct.keys) else { return }
@@ -2657,7 +3170,9 @@ final class PTTEngine {
         let messageID = MessageID.random()
         // The group key only ever travels under a post-quantum session; until ours with this
         // contact is ready, the invite waits (it's re-sent once the exchange completes).
-        guard let session = direct.session, session.isQuantumSafe,
+        // (Nor to a contact whose one-time pad is established but not yet mixed into the session:
+        // PADLINK.md §7.3 rule 2. It is re-sent once the link is pad-seeded.)
+        guard !padHolds(contact.id), let session = direct.session, session.isQuantumSafe,
               let epoch = session.keys(forEpoch: session.sendEpoch), epoch.epoch >= 1,
               let target = SealTarget(identity: contact.identity, oneTimeKey: nil, prekey: contact.reachability.prekey,
                                       epoch: epoch, allowStatic: true) else {
@@ -3233,15 +3748,25 @@ final class PTTEngine {
                 let answer = stored
                 DispatchQueue.main.async { completion(answer) }
             }
-            guard contact(id: id) != nil, !isBlocked(id), !vault.isUnavailable(id),
-                  var book = vault.book(for: id) ?? vault.newBook(local: identity.id, peer: id),
-                  book.store(block: index, bytes: bytes), vault.commit(book, for: id) else { return }
+            guard contact(id: id) != nil, !isBlocked(id), !vault.isUnavailable(id) else { return }
+            let isNew = vault.book(for: id) == nil
+            guard var book = vault.book(for: id) ?? vault.newBook(local: identity.id, peer: id) else { return }
+            if isNew {
+                // A new pad numbers its blocks from 0 again. If the session's stored answer names
+                // a link cell, that was a cell of an earlier pad (removed, or lost): noted, on
+                // disk, before the new pad exists, so that the tidy-up of §6.3 never spends the
+                // new pad's cell of the same name for it. (See `PadRecord.answeredBefore`.)
+                let answered = directChannel(for: id)?.session?.answeredOfferID
+                updatePadRecord(id) { $0.answeredBefore = answered }
+                guard saveNow() else { return }
+            }
+            guard book.store(block: index, bytes: bytes), vault.commit(book, for: id) else { return }
             stored = true
-            if padRecord(id)?.hasPad != true {
+            if isNew || padRecord(id)?.hasPad != true {
                 // The first block: from here on, a missing pad file means the pad was lost.
                 updatePadRecord(id) { record in
                     record.hasPad = true
-                    record.made = record.made ?? Date()
+                    record.made = isNew ? Date() : (record.made ?? Date())
                     record.peerHoldsPad = false
                 }
                 _ = saveNow()
@@ -3274,6 +3799,9 @@ final class PTTEngine {
     func padDrop(below floor: UInt16, with id: IdentityID) {
         queue.async { [self] in
             guard var book = vault.book(for: id), book.dropBlocks(below: floor) > 0, vault.commit(book, for: id) else { return }
+            // A link cell reserved for a pending offer may have gone with its block: that offer
+            // can never complete, and is dropped (§6.3).
+            reconcilePad(id)
             publish()
         }
     }
@@ -3281,13 +3809,19 @@ final class PTTEngine {
     /// The pairing screen is done with this contact (the phones parted, or it closed).
     func padExchangeEnded(with id: IdentityID) {
         queue.async { [self] in
-            guard contact(id: id) != nil else { return }
+            guard let contact = contact(id: id) else { return }
             // §7.3: established once this phone holds four link cells it can still take.
-            if let book = vault.book(for: id), book.canEstablish, !isEstablished(id) {
-                updatePadRecord(id) { $0.established = true }
-                _ = saveNow()
+            if let book = vault.book(for: id), book.canEstablish { establish(id) }
+            guard isEstablished(id) else {
+                publish()
+                return
             }
-            publish()
+            // A pairing lets a first mix that was given up be tried again (§7.2).
+            updatePadRecord(id) { $0.mixTried = false }
+            // On disk before the first pad offer can go out: a relaunch must not find this
+            // link free of the pad again.
+            _ = saveNow()
+            startFirstMix(with: contact)
         }
     }
 
@@ -3317,7 +3851,12 @@ final class PTTEngine {
                 return
             }
             state.pads.removeAll { $0.id == id }
+            padUntidy.remove(id)
+            padOfferOnDisk[id] = nil
+            lastRefusedRestart[id] = nil
             save()
+            // A pending offer of ours that was made with the pad can never complete now: dropped.
+            reconcilePad(id)
         }
     }
 
@@ -3326,7 +3865,9 @@ final class PTTEngine {
         var statuses: [IdentityID: PadStatus] = [:]
         for contact in state.contacts {
             let record = padRecord(contact.id), book = vault.book(for: contact.id)
-            guard record != nil || book != nil || vault.isUnavailable(contact.id) else { continue }
+            // (A record that holds nothing to show, only bookkeeping, is no pad.)
+            let flagged = record.map { $0.hasPad || $0.established || $0.peerHoldsPad || $0.refusedRestarts > 0 } ?? false
+            guard flagged || book != nil || vault.isUnavailable(contact.id) else { continue }
             let counts = book?.counts ?? PadCounts()
             var status = PadStatus()
             status.hasPad = counts.blocks > 0
@@ -3554,8 +4095,10 @@ final class PTTEngine {
         }
         for name in t.unsecured {
             legs.append(.init(peer: name, route: .failed,
-                              reason: "not sent: the post-quantum link with them isn't set up yet (it sets itself up "
-                                + "the next time you're both online)"))
+                              reason: t.padHeld.contains(name)
+                                ? "not sent: the link with them is being secured with the one-time pad"
+                                : "not sent: the post-quantum link with them isn't set up yet (it sets itself up "
+                                    + "the next time you're both online)"))
         }
         for contact in missed {
             let reason: String?
@@ -3969,14 +4512,25 @@ final class PTTEngine {
 
     /// What the extension and the watch work from: the same keys, contacts and channels, with
     /// the contacts' per-HELLO ordering timestamps zeroed so a keep-alive never looks like a change.
-    private func syncPayload(relayMailbox: Data?, pushKey: PushKey?) -> WatchSync {
-        WatchSync(signingSeed: identity.signingSeed, keyAgreementSeed: identity.keyAgreementSeed,
-                  prekeys: prekeys.store, displayName: state.settings.displayName,
-                  contacts: state.contacts.map(\.forSync), channels: state.channels,
-                  selectedChannel: state.settings.selectedChannel,
-                  relayMailbox: relayMailbox, pushKey: pushKey, oneTimeKeys: prekeys.oneTime,
-                  blocked: state.blocked.isEmpty ? nil : state.blocked.map(\.id),
-                  joinCodesLive: !liveJoinCodes.isEmpty)
+    ///
+    /// `forWatch`: the watch seals voice by itself with its copy of a session, and knows nothing
+    /// about pads. So its copy leaves out the session of a contact whose one-time pad is
+    /// established but not yet mixed in (PADLINK.md §7.3 rule 2): to the watch that link is
+    /// then not secured, and it sends nothing on it. (No such contact: the same channels.)
+    private func syncPayload(relayMailbox: Data?, pushKey: PushKey?, forWatch: Bool = false) -> WatchSync {
+        var channels = state.channels
+        if forWatch {
+            for i in channels.indices where channels[i].kind == .direct {
+                if let member = channels[i].members.first, padHolds(member) { channels[i].session = nil }
+            }
+        }
+        return WatchSync(signingSeed: identity.signingSeed, keyAgreementSeed: identity.keyAgreementSeed,
+                         prekeys: prekeys.store, displayName: state.settings.displayName,
+                         contacts: state.contacts.map(\.forSync), channels: channels,
+                         selectedChannel: state.settings.selectedChannel,
+                         relayMailbox: relayMailbox, pushKey: pushKey, oneTimeKeys: prekeys.oneTime,
+                         blocked: state.blocked.isEmpty ? nil : state.blocked.map(\.id),
+                         joinCodesLive: !liveJoinCodes.isEmpty)
     }
 
     /// Shares what the notification service extension needs to open relayed messages (our keys,
@@ -4008,7 +4562,7 @@ final class PTTEngine {
         // leave messages in the relay but wake nobody. Read once; a link install resets it.
         if cachedPushKey == nil { cachedPushKey = PushKeyKeychain.load() ?? PushKey.fromBundle() }
         let sync = syncPayload(relayMailbox: relay != nil && state.settings.relayEnabled ? state.relayMailbox : nil,
-                               pushKey: cachedPushKey)
+                               pushKey: cachedPushKey, forWatch: true)
         guard sync != lastWatchSync, let data = try? JSONEncoder().encode(sync) else { return }
         lastWatchSync = sync
         onWatchSync?(data)

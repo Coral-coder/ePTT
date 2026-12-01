@@ -192,6 +192,11 @@ struct PadRecord: Codable, Equatable {
     var mixTried = false
     /// §7.3 rule 5: when this phone last restarted the link by itself.
     var lastAutoRestart: Date?
+    /// The offer the session had last answered when this pad's first block was stored. If
+    /// that answer named a link cell, it was a cell of an earlier pad (since removed or lost),
+    /// and block indexes start again with a new pad: the tidy-up of §6.3 must not spend the
+    /// new pad's cell of the same name for it. An ID, never a pad byte.
+    var answeredBefore: MessageID?
 
     init(id: IdentityID) { self.id = id }
 }
@@ -212,6 +217,7 @@ extension PadRecord {
         firstMixAfter = try? c.decodeIfPresent(Date.self, forKey: .firstMixAfter)
         mixTried = (try? c.decodeIfPresent(Bool.self, forKey: .mixTried)) ?? false
         lastAutoRestart = try? c.decodeIfPresent(Date.self, forKey: .lastAutoRestart)
+        answeredBefore = try? c.decodeIfPresent(MessageID.self, forKey: .answeredBefore)
     }
 }
 
