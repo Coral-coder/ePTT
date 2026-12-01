@@ -419,8 +419,11 @@ final class PTTEngine {
             transport.onCandidatesChanged = { [weak self] _ in self?.announceReachability() }
             applyTransportSettings()
             // Before anything can be sent or answered: every pad in step with its session
-            // (PADLINK.md §6.3, "at launch").
-            for contact in state.contacts { reconcilePad(contact.id) }
+            // (PADLINK.md §6.3, "at launch"), and every pad that is big enough established.
+            for contact in state.contacts {
+                reconcilePad(contact.id)
+                establishIfReady(contact)
+            }
             transport.start()
             startHousekeeping()
             syncInbox()
@@ -1726,8 +1729,9 @@ final class PTTEngine {
             save()
             // The order of writes (§6.3): the session is on disk; now the link cell is zeroed in
             // the pad file, so the mask that went into the new root exists nowhere any more.
-            // Until that write has worked nothing with content goes out (`padHolds`), and the new
-            // epoch is not confirmed to them; housekeeping tries again and then does both.
+            // Until that write has worked nothing with content goes out (`padHolds`), and nothing
+            // else is sealed under the new keys either (`padKeysHeldBack`), so the new epoch is
+            // not confirmed to them; housekeeping tries again and then does both.
             guard reconcilePad(contact.id) else {
                 noteLink(contact.id, "couldn't save the one-time pad: holding the new keys back until it is saved")
                 return
@@ -1779,6 +1783,18 @@ final class PTTEngine {
         return !(directChannel(for: id)?.session?.isPadSeeded ?? false)
     }
 
+    /// The keys this session seals with came out of a pad-mixed exchange whose link cell is
+    /// not zeroed on disk yet (`handleRekeyAccept`, when the pad file would not take the
+    /// write). §6.3: the session, then the pad file, then anything is sent. So until
+    /// housekeeping has made that write, nothing at all is sealed under those keys: no HELLO
+    /// either, which would confirm the new epoch to them as surely as voice would. False for
+    /// every contact without a pad.
+    private func padKeysHeldBack(_ id: IdentityID) -> Bool {
+        guard padUntidy.contains(id), let session = directChannel(for: id)?.session,
+              let mixed = session.padEpoch else { return false }
+        return session.epoch == mixed && session.sendEpoch == mixed
+    }
+
     private func directIndex(for id: IdentityID) -> Int? {
         state.channels.firstIndex { $0.kind == .direct && $0.members == [id] }
     }
@@ -1800,6 +1816,22 @@ final class PTTEngine {
             lastOfferSent[state.channels[i].id] = nil
         }
         noteLink(id, "one-time pad established: from now on this link starts and restarts only with the pad")
+    }
+
+    /// §7.3 names a condition, not a moment: a contact's pad is established once this phone
+    /// holds four link cells it can still take. `padExchangeEnded` sees to that when the
+    /// pairing screen says the exchange is over. If the app was closed before the screen could
+    /// say so (swiped away with the phones still together, or killed), the pad file holds the
+    /// cells and nothing has flagged the contact: the link would stay off the pad, and
+    /// nobody would be told. So it is caught up at launch. Does nothing for a contact that is
+    /// established already, or whose pad is absent, unreadable or too small.
+    private func establishIfReady(_ contact: Contact) {
+        let id = contact.id
+        guard !isEstablished(id), vault.book(for: id)?.canEstablish == true else { return }
+        establish(id)
+        // On disk before the first pad offer can go out, as in `padExchangeEnded`.
+        _ = saveNow()
+        startFirstMix(with: contact)
     }
 
     /// Brings the contact's pad file in step with its session (PADLINK.md §6.3). Run at
@@ -1977,6 +2009,9 @@ final class PTTEngine {
                 if made.baseEpoch >= 1 { record.mixTried = true }
             }
         }
+        // Whatever happened above, the only offer that leaves this function is one made with a
+        // link cell: this contact's pad is established and the session is not pad-seeded.
+        guard offer.padFields != nil else { return }
         // From the classical epoch: signed as well, as every restart is. The pad fields are not
         // under the signature; their own tag binds them.
         if offer.baseEpoch == 0 { try? offer.signRestart(by: identity, channelID: channelID) }
@@ -4188,7 +4223,8 @@ final class PTTEngine {
     }
 
     private func sendCard(to contact: Contact) {
-        guard let direct = directChannel(for: contact.id), let card = try? myCard(for: contact),
+        guard !padKeysHeldBack(contact.id),
+              let direct = directChannel(for: contact.id), let card = try? myCard(for: contact),
               let packet = try? builder.seal(.card, plaintext: card.encoded, keys: direct.keys) else { return }
         deliverAnyway(packet, to: contact)
     }
@@ -4216,6 +4252,8 @@ final class PTTEngine {
 
     private func helloPacket(replyRequested: Bool, keys: ChannelKeys, to contact: Contact, away: Bool = false,
                              receipt: Bool = false) -> Data? {
+        // Not under keys whose link cell is still to be zeroed in the pad file (PADLINK.md §6.3).
+        guard !padKeysHeldBack(contact.id) else { return nil }
         var flags: UInt8 = (replyRequested ? Hello.replyRequested : 0) | Hello.sendsReceipts
         if away { flags |= Hello.away }
         if receipt { flags |= Hello.receipt }

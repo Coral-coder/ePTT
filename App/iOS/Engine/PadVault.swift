@@ -142,6 +142,9 @@ final class PadVault {
     @discardableResult
     func delete(for id: IdentityID) -> Bool {
         guard let url = url(for: id) else { return books[id] == nil && !unavailable.contains(id) }
+        // A copy left behind by a write that never finished holds pad bytes too: it goes now,
+        // not at the next launch.
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: url.path + PadVault.temporarySuffix))
         if FileManager.default.fileExists(atPath: url.path) {
             do {
                 try FileManager.default.removeItem(at: url)
@@ -163,6 +166,8 @@ final class PadVault {
         do {
             try data.write(to: temporary, options: [.completeFileProtectionUntilFirstUserAuthentication])
         } catch {
+            // Whatever part of it was written is pad bytes outside the pad file.
+            try? FileManager.default.removeItem(at: temporary)
             return false
         }
         guard flush(temporary.path), rename(temporary.path, url.path) == 0 else {
