@@ -132,8 +132,15 @@ public struct PadLinkCell: CustomStringConvertible, CustomDebugStringConvertible
 /// for a field of the wrong length instead of producing an input that could be.
 ///
 /// Lengths: a channel ID is 16 bytes (`ChannelID.bytes`), an identity ID 16 (`IdentityID.bytes`),
-/// a message or offer ID 8 (`MessageID.bytes`), a pad reference 3.
+/// a message or offer ID 8 (`MessageID.bytes`), a pad reference 3. The IDs are checked here too:
+/// their own initialisers refuse any other length, but an ID read back from stored state is
+/// not built through them, and one of the wrong length would move every field after it.
 public enum PadMAC {
+    /// The fixed-length fields every input starts with are the lengths they must be.
+    private static func idsAreWellFormed(channelID: ChannelID, identities: [IdentityID], messageID: MessageID) -> Bool {
+        channelID.bytes.count == 16 && identities.allSatisfy { $0.bytes.count == 16 } && messageID.bytes.count == 8
+    }
+
     /// M_offer = v2("pad-offer") (18) ‖ channel_id (16) ‖ initiator_id (16) ‖ responder_id (16)
     ///           ‖ offer_id (8) ‖ base_epoch (2) ‖ kem_public_key (1568) ‖ dh_public_key (32)
     ///           ‖ pad_ref (3): 1679 bytes.
@@ -142,7 +149,10 @@ public enum PadMAC {
     public static func offerInput(channelID: ChannelID, initiatorID: IdentityID, responderID: IdentityID,
                                   offerID: MessageID, baseEpoch: UInt16, kemPublicKey: Data, dhPublicKey: Data,
                                   padRef: PadRef) -> Data? {
-        guard kemPublicKey.count == PQKEM.publicKeyLength, dhPublicKey.count == 32 else { return nil }
+        guard kemPublicKey.count == PQKEM.publicKeyLength, dhPublicKey.count == 32,
+              idsAreWellFormed(channelID: channelID, identities: [initiatorID, responderID], messageID: offerID) else {
+            return nil
+        }
         return exchangeInput(label: "pad-offer", channelID: channelID, initiatorID: initiatorID,
                              responderID: responderID, offerID: offerID, baseEpoch: baseEpoch,
                              kemValue: kemPublicKey, dhPublicKey: dhPublicKey, padRef: padRef)
@@ -155,7 +165,10 @@ public enum PadMAC {
     public static func acceptInput(channelID: ChannelID, initiatorID: IdentityID, responderID: IdentityID,
                                    offerID: MessageID, baseEpoch: UInt16, kemCiphertext: Data, dhPublicKey: Data,
                                    padRef: PadRef) -> Data? {
-        guard kemCiphertext.count == PQKEM.ciphertextLength, dhPublicKey.count == 32 else { return nil }
+        guard kemCiphertext.count == PQKEM.ciphertextLength, dhPublicKey.count == 32,
+              idsAreWellFormed(channelID: channelID, identities: [initiatorID, responderID], messageID: offerID) else {
+            return nil
+        }
         return exchangeInput(label: "pad-accept", channelID: channelID, initiatorID: initiatorID,
                              responderID: responderID, offerID: offerID, baseEpoch: baseEpoch,
                              kemValue: kemCiphertext, dhPublicKey: dhPublicKey, padRef: padRef)
@@ -181,7 +194,8 @@ public enum PadMAC {
     /// `senderID` is the sealing phone's full identity ID; `timestamp` the CALL_ALERT's own.
     public static func textInput(channelID: ChannelID, senderID: IdentityID, messageID: MessageID, padRef: PadRef,
                                  timestamp: UInt64, ciphertext: Data) -> Data? {
-        guard ciphertext.count == PadGeometry.streamLength else { return nil }
+        guard ciphertext.count == PadGeometry.streamLength,
+              idsAreWellFormed(channelID: channelID, identities: [senderID], messageID: messageID) else { return nil }
         var d = Primitives.v2("pad-text")
         d.append(channelID.bytes)
         d.append(senderID.bytes)

@@ -478,8 +478,10 @@ public struct PairSession: Codable, Equatable {
     /// - While an offer WITHOUT pad is pending from the current epoch this throws
     ///   `SessionError.offerPending` and changes nothing. Drop that offer first
     ///   (`dropPendingOffer`), as §7.3 rule 3 has an established phone do.
-    /// - Throws `SessionError.padCellUnusable` for a cell that is not a usable link cell, and
-    ///   `SessionError.epochExhausted` at the last epoch.
+    /// - Throws `SessionError.padCellUnusable` for a cell that is not a usable link cell, or
+    ///   whose offer key already tagged the offer this session still holds from an earlier
+    ///   epoch (a second, different offer under it would be a second message under a one-time
+    ///   key), and `SessionError.epochExhausted` at the last epoch.
     public mutating func padOffer(offerID: MessageID, cell: PadLinkCell, channelID: ChannelID, localID: IdentityID,
                                   peerID: IdentityID, now: Date = Date()) throws -> PQOffer {
         guard epoch < UInt16.max else { throw SessionError.epochExhausted }
@@ -488,6 +490,12 @@ public struct PairSession: Codable, Equatable {
             return try Self.message(for: p, now: now)
         }
         guard Self.isUsable(cell) else { throw SessionError.padCellUnusable }
+        // What is still pending here is an offer from another epoch, about to be replaced. If it
+        // was made with this very cell, the cell's offer key has tagged it, and the offer made
+        // below would be a different message under the same key. (No honest sequence gets
+        // here: the session clears its pending offer whenever the epoch moves. State put back
+        // together from two sources can.)
+        if let stale = pending, stale.padRef == cell.ref { throw SessionError.padCellUnusable }
         let kem = try PQKEM.generate()
         let dh = Curve25519.KeyAgreement.PrivateKey()
         guard let input = PadMAC.offerInput(channelID: channelID, initiatorID: localID, responderID: peerID,
