@@ -103,6 +103,13 @@ struct JoinRequestRow: View {
         .padding(.horizontal, 14)
         .frame(minHeight: 72)
         .glass(cornerRadius: 20, glow: 0.35, strong: true)
+        .contextMenu {
+            Button(role: .destructive) {
+                model.engine.blockJoinRequest(request.id)
+            } label: {
+                Label("Block \(request.name)", systemImage: "hand.raised")
+            }
+        }
     }
 }
 
@@ -156,6 +163,8 @@ struct GroupCard: View {
     @EnvironmentObject private var model: AppModel
     let channel: Channel
     @State private var inviting = false
+    @State private var renaming = false
+    @State private var newName = ""
 
     private var selected: Bool { model.snapshot.settings.selectedChannel == channel.id }
 
@@ -210,12 +219,39 @@ struct GroupCard: View {
                 .strokeBorder(selected ? NX.ice.opacity(0.85) : .clear, lineWidth: 1)
         )
         .sheet(isPresented: $inviting) { GroupInviteView(channel: channel) }
+        .alert("Rename group", isPresented: $renaming) {
+            TextField("Name", text: $newName)
+            Button("Rename") { model.engine.renameGroup(channel.id, to: newName) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Everyone in the group sees the new name.")
+        }
         .contextMenu {
             PinMenuItem(channel: channel.id)
+            Button {
+                newName = channel.name
+                renaming = true
+            } label: {
+                Label("Rename", systemImage: "pencil")
+            }
             Button {
                 inviting = true
             } label: {
                 Label("Invite with QR code", systemImage: "qrcode")
+            }
+            if !channel.members.isEmpty {
+                // Removing someone changes the group key, so they can't hear anything said after.
+                Menu {
+                    ForEach(channel.members, id: \.self) { member in
+                        Button(role: .destructive) {
+                            model.engine.removeMember(member, from: channel.id)
+                        } label: {
+                            Text(model.snapshot.contacts.first { $0.id == member }?.name ?? "Unknown member")
+                        }
+                    }
+                } label: {
+                    Label("Remove member", systemImage: "person.badge.minus")
+                }
             }
             Button(role: .destructive) {
                 model.engine.leaveGroup(channel.id)

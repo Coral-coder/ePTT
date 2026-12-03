@@ -31,6 +31,20 @@ public enum OrbitCode {
     /// Frames one message can span.
     public static let maxFrames = 127
 
+    // Padlink 1 (PADLINK.md §5.1): the one-time pad crosses the same optical channel in frames
+    // of the same layout, marked by a `total` no contact card can produce. A build without
+    // Padlink refuses that value in `Frame.init?(bytes:)`, so to it a pad frame is an unreadable
+    // picture: nothing is collected, counted or rejected.
+    /// The `total` of every pad frame. A frame is a pad frame if and only if its total is this.
+    public static let padTotal = 200
+    /// The session byte of a pad frame: fixed by role, so a phone knows its own reflection.
+    public static let padSessionLow: UInt8 = 0x4C, padSessionHigh: UInt8 = 0x48
+    /// Pad frames have kind 0 and index 0…15 (DATA) or 16 (STATUS).
+    public static let padStatusIndex = 16
+    /// How long one pad frame stays on the screen. Its own constant: pad frames only pass between
+    /// builds that know them, so their rate need not be the handshake's.
+    public static let padFrameSeconds = 0.25
+
     static func ringMid(_ k: Int) -> Double { quiet + ringThickness * (Double(k) + 0.5) }
 
     /// Code angle of the centre of cell j in a ring of n cells: cell 0 is at the top, under the bar.
@@ -63,7 +77,7 @@ public enum OrbitCode {
     public struct Frame: Hashable {
         public var kind: UInt8        // 0 or 1
         public var index: Int         // 0…126
-        public var total: Int         // 1…127
+        public var total: Int         // 1…127, or `padTotal`
         public var session: UInt8
         public var payload: [UInt8]   // 26 bytes
 
@@ -74,6 +88,9 @@ public enum OrbitCode {
             self.session = session
             self.payload = Array((payload + [UInt8](repeating: 0, count: OrbitCode.payloadBytes)).prefix(OrbitCode.payloadBytes))
         }
+
+        /// A frame of the pad exchange (PADLINK.md §5.1), not of the handshake.
+        public var isPad: Bool { total == OrbitCode.padTotal }
 
         var bytes: [UInt8] {
             let head: UInt8 = kind << 7 | UInt8(index)
@@ -91,7 +108,13 @@ public enum OrbitCode {
             total = Int(b[1])
             session = b[2]
             payload = Array(b[3..<29])
-            guard total > 0, total <= OrbitCode.maxFrames, index < total else { return nil }
+            if total == OrbitCode.padTotal {
+                // The one value above `maxFrames` that parses, and only in the shapes the pad
+                // exchange uses: 128…199 and 201…255 stay refused, as they always were.
+                guard kind == 0, index <= OrbitCode.padStatusIndex else { return nil }
+            } else {
+                guard total > 0, total <= OrbitCode.maxFrames, index < total else { return nil }
+            }
         }
     }
 

@@ -27,9 +27,46 @@ enum RelayInbox {
     /// iOS looks for notification sounds in the app group's Library/Sounds.
     static var soundsDirectory: URL? {
         guard let container else { return nil }
-        let dir = container.appendingPathComponent("Library/Sounds", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return ownFolder(container.appendingPathComponent("Library/Sounds", isDirectory: true))
+    }
+
+    // MARK: - Out of backups
+
+    /// Received messages stay on this device: nothing here goes into an iCloud or computer
+    /// backup. A notification sound, a message held from a live link and the replay copy are
+    /// audio anyone could play, and the ledgers beside them say who talked and when.
+    ///
+    /// On a folder the mark covers everything in it. On a file it lasts only as long as that
+    /// file: one written again (atomically, or after being removed) is a new file and needs it
+    /// again, as Store does for the state file.
+    private static func excludeFromBackup(_ url: URL) {
+        var url = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+    }
+
+    /// A folder of ours in the container, made if it isn't there and marked as it is made.
+    private static func ownFolder(_ dir: URL) -> URL {
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            excludeFromBackup(dir)
+        }
         return dir
+    }
+
+    /// Marks again whatever is already there: for installs from before the folders and files
+    /// were marked, and in case a mark was lost. Called when the app launches and each time the
+    /// notification extension runs.
+    static func keepOutOfBackups() {
+        guard let container else { return }
+        // The whole container, if iOS honours the mark on a folder it made itself. Nothing in it
+        // is worth restoring (the keys it goes with never leave this device); the folders and
+        // files that matter are marked one by one below and don't count on this.
+        excludeFromBackup(container)
+        for url in [soundsDirectory, heldDirectory, lastDataURL, lastInfoURL, ledgerURL, relayedURL, padEnvelopesURL].compactMap({ $0 }) {
+            excludeFromBackup(url)
+        }
     }
 
     // MARK: - Keys for the extension
@@ -53,8 +90,11 @@ enum RelayInbox {
             kSecAttrAccount as String: account,
             kSecAttrAccessGroup as String: group,
         ]
-        SecItemDelete(base as CFDictionary)
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        // Update in place when it exists (one securityd round trip), else add it.
+        let update: [String: Any] = [kSecValueData as String: data]
+        if SecItemUpdate(base as CFDictionary, update as CFDictionary) == errSecSuccess { return }
+        SecItemDelete(base as CFDictionary)
         var item = base
         item[kSecValueData as String] = data
         // The extension runs while the phone is locked, after the first unlock since boot.
@@ -133,14 +173,19 @@ enum RelayInbox {
     private static func write(_ entries: [Heard]) {
         guard let url = ledgerURL, let data = try? JSONEncoder().encode(entries) else { return }
         try? data.write(to: url, options: .atomic)
+        excludeFromBackup(url)
     }
 
-    /// Deletes notification sounds older than the relay lifetime.
-    static func purgeOldSounds() {
+    /// How long a decoded notification sound (plain audio on disk, which iOS needs to play it)
+    /// is kept: long enough for the notification to sound, no longer.
+    static let soundLifetime: TimeInterval = 10 * 60
+
+    /// Deletes decoded notification sounds once they've played (all of them with `olderThan: 0`).
+    static func purgeOldSounds(olderThan age: TimeInterval = soundLifetime) {
         guard let dir = soundsDirectory,
               let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.creationDateKey])
         else { return }
-        let cutoff = Date().addingTimeInterval(-Relay.lifetime)
+        let cutoff = Date().addingTimeInterval(-age)
         for file in files where file.lastPathComponent.hasPrefix("rx-") {
             let created = (try? file.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
             if created < cutoff { try? FileManager.default.removeItem(at: file) }
@@ -202,14 +247,15 @@ enum RelayInbox {
         var codec: UInt8 = 0
         var sampleRate: UInt32 = 0
         var frameMilliseconds: UInt8 = 0
+        /// Who sent it, so blocking them removes what was held (older entries: unknown).
+        var sender: SenderID? = nil
     }
 
     static let heldLifetime: TimeInterval = 24 * 3600
 
     private static var heldDirectory: URL? {
         guard let dir = container?.appendingPathComponent("held", isDirectory: true) else { return nil }
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        return ownFolder(dir)
     }
 
     static func hold(_ held: Held, audio: Data) {
@@ -276,8 +322,35 @@ enum RelayInbox {
         try? FileManager.default.removeItem(at: dataURL)
         if info.replayable, let audio {
             try? audio.write(to: dataURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            excludeFromBackup(dataURL)
         }
-        if let data = try? JSONEncoder().encode(info) { try? data.write(to: infoURL, options: .atomic) }
+        if let data = try? JSONEncoder().encode(info) {
+            try? data.write(to: infoURL, options: .atomic)
+            excludeFromBackup(infoURL)
+        }
+    }
+
+    /// Burns the replay copy now: its audio and its details.
+    static func burnLastReceived() {
+        for url in [lastDataURL, lastInfoURL].compactMap({ $0 }) { try? FileManager.default.removeItem(at: url) }
+    }
+
+    /// Deletes the replay copy once its hour is up, whether or not anyone asks for it.
+    static func purgeExpiredReplay(now: Date = Date()) {
+        guard let infoURL = lastInfoURL, let raw = try? Data(contentsOf: infoURL),
+              let info = try? JSONDecoder().decode(LastReceived.self, from: raw),
+              now.timeIntervalSince(info.date) >= replayLifetime else { return }
+        burnLastReceived()
+    }
+
+    /// Erases every received message this device still holds in the clear or could replay:
+    /// decoded notification sounds, the replay copy, and Do Not Disturb messages held from a
+    /// live link (kept as decoded frames). Held relay messages stay sealed until they play, and
+    /// are deleted as they do.
+    static func burnReceivedAudio() {
+        purgeOldSounds(olderThan: 0)
+        burnLastReceived()
+        for held in heldMessages() where held.source == .frames { removeHeld(held.id) }
     }
 
     /// The last message's details if it can be replayed, without reading its audio (cheap).
@@ -350,18 +423,15 @@ enum RelayInbox {
     static func open(_ payload: Data, with sync: WatchSync, maxSeconds: Double = maxSoundSeconds) -> Message? {
         guard let local = try? LocalIdentity(signingSeed: sync.signingSeed, keyAgreementSeed: sync.keyAgreementSeed),
               let packets = try? Relay.decode(payload) else { return nil }
-        let prekeys = sync.prekeys
-        var processor = PacketProcessor(local: local, agreement: local.keyAgreement(prekeys: { prekeys }))
+        var processor = PacketProcessor(local: local, agreement: sync.keyAgreement(local))
         var start: BurstStart?
         var talker = "NXTPTT"
         var sender: SenderID?
         var channelName = ""
         var frames: [UInt32: Data] = [:]
         for packet in packets {
-            guard let inbound = try? processor.process(
-                packet, maxAge: Relay.lifetime,
-                channelLookup: { id in sync.channels.first { $0.id == id } },
-                memberLookup: { id in sync.contacts.first { $0.senderID == id }?.identity }) else { continue }
+            guard let inbound = sync.open(packet, processor: &processor) else { continue }
+            if let keyID = inbound.openedKeyID, OneTimeKeyStore.isOneTime(keyID) { noteOneTimeKeyUsed(keyID) }
             switch inbound.message {
             case .burstStart(let s):
                 start = s
@@ -392,27 +462,138 @@ enum RelayInbox {
 
     /// A relayed call alert (a page, not audio): who sent it and any text. Nil if the payload
     /// isn't a call alert for us.
-    static func callAlert(in payload: Data, with sync: WatchSync) -> (name: String, text: String?, sender: SenderID)? {
+    ///
+    /// `pad`: the alert carries a text sealed with the pair's one-time pad (docs/PADLINK.md §8).
+    /// Only the protocol-2 layers were removed here; what is left is its inner envelope, which
+    /// the app alone can open. `text` is nil then, and whoever shows the alert must say "a
+    /// one-time-pad message", never show it as a bare page.
+    static func callAlert(in payload: Data, with sync: WatchSync)
+        -> (name: String, text: String?, sender: SenderID, pad: PadEnvelope?)? {
         guard let packets = try? Relay.decode(payload) else { return nil }
-        return callAlert(packets: packets, with: sync)
+        return callAlert(packets: packets, with: sync)   // shielded; unshielded below
     }
 
-    /// The same, for a single sealed packet (a call alert that arrived as a push).
-    static func callAlert(packets: [Data], with sync: WatchSync) -> (name: String, text: String?, sender: SenderID)? {
+    /// The same, for shielded packets (e.g. a call alert that arrived as a push).
+    static func callAlert(packets wire: [Data], with sync: WatchSync)
+        -> (name: String, text: String?, sender: SenderID, pad: PadEnvelope?)? {
         guard let local = try? LocalIdentity(signingSeed: sync.signingSeed, keyAgreementSeed: sync.keyAgreementSeed)
         else { return nil }
-        let prekeys = sync.prekeys
-        var processor = PacketProcessor(local: local, agreement: local.keyAgreement(prekeys: { prekeys }))
+        let packets = wire
+        var processor = PacketProcessor(local: local, agreement: sync.keyAgreement(local))
         for packet in packets {
-            guard let inbound = try? processor.process(
-                packet, maxAge: Relay.lifetime,
-                channelLookup: { id in sync.channels.first { $0.id == id } },
-                memberLookup: { id in sync.contacts.first { $0.senderID == id }?.identity }),
+            guard let inbound = sync.open(packet, processor: &processor),
                   case .callAlert(let alert) = inbound.message else { continue }
-            let name = sync.contacts.first { $0.senderID == inbound.header.senderID }?.name ?? alert.name
-            return (name, alert.text, inbound.header.senderID)
+            if let keyID = inbound.openedKeyID, OneTimeKeyStore.isOneTime(keyID) { noteOneTimeKeyUsed(keyID) }
+            let contact = sync.contacts.first { $0.senderID == inbound.header.senderID }
+            let name = contact?.name ?? alert.name
+            var pad: PadEnvelope?
+            if let padText = alert.padText, let contact {
+                pad = PadEnvelope(channelID: inbound.channel.id.bytes, sender: contact.id.bytes,
+                                  messageID: inbound.header.messageID.bytes, timestamp: alert.timestamp,
+                                  padText: padText, received: Date(), slow: true)
+            }
+            return (name, alert.text, inbound.header.senderID, pad)
         }
         return nil
+    }
+
+    // MARK: - Pad-sealed texts kept for the app (docs/PADLINK.md §8, Delivery)
+
+    /// A text sealed with a one-time pad is opened only by the app, while it is on screen: the
+    /// pad is in the app's own container, and the opened text may exist nowhere but there.
+    /// Everything else that receives one (this extension, the app in the background or on Do
+    /// Not Disturb, the phone while the Apple Watch is in charge) removes the protocol-2 layers
+    /// and keeps this: the inner envelope. It is sealed bytes, safe to keep in the app group,
+    /// and the pad's own tag covers the channel, the sender, the message ID, the timestamp and
+    /// the text, so nothing in it can be altered without the app noticing.
+    struct PadEnvelope: Codable, Equatable {
+        /// The direct channel's ID (16 bytes).
+        var channelID: Data
+        /// The sender's identity ID (16 bytes).
+        var sender: Data
+        /// The packet's message ID (8 bytes).
+        var messageID: Data
+        /// The CALL_ALERT's own timestamp, in milliseconds: the send time the pad tag covers.
+        var timestamp: UInt64
+        /// pad_ref ‖ ct ‖ tag: 83 bytes.
+        var padText: Data
+        /// When it arrived on this phone, by this phone's clock.
+        var received: Date
+        /// It came by a path that may take up to a day (the relay, or a notification): the age
+        /// limit it was accepted under, and is held to once the pad has authenticated its time.
+        var slow: Bool
+
+        /// One message, however many copies of it arrive.
+        var key: String { (sender + messageID).base64EncodedString() }
+    }
+
+    /// The words of the notification for a pad-sealed text. Fixed: never a word of the text.
+    static func padNotice(from name: String) -> String {
+        "One-time-pad message from \(name). Open NXTPTT to read it."
+    }
+
+    /// At most this many are kept, the newest.
+    static let maxPadEnvelopes = 50
+
+    private static var padEnvelopesURL: URL? { container?.appendingPathComponent("pad-envelopes.json") }
+
+    /// The app and the notification extension both change the file: one at a time.
+    private static func withPadEnvelopeLock<T>(_ body: () -> T) -> T {
+        guard let path = container?.appendingPathComponent("pad-envelopes.lock").path else { return body() }
+        if !FileManager.default.fileExists(atPath: path) {
+            _ = FileManager.default.createFile(atPath: path, contents: nil)
+        }
+        guard let lock = FileHandle(forUpdatingAtPath: path) else { return body() }
+        defer { try? lock.close() }   // closing lets the lock go
+        _ = flock(lock.fileDescriptor, LOCK_EX)
+        return body()
+    }
+
+    private static func readPadEnvelopes() -> [PadEnvelope] {
+        guard let url = padEnvelopesURL, let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([PadEnvelope].self, from: data)) ?? []
+    }
+
+    private static func writePadEnvelopes(_ envelopes: [PadEnvelope]) {
+        guard let url = padEnvelopesURL else { return }
+        if envelopes.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(envelopes) else { return }
+        // Readable while the phone is locked (the extension adds to it then). Who wrote to
+        // whom, and when: out of backups, marked again because a replaced file loses the mark.
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        excludeFromBackup(url)
+    }
+
+    /// The kept envelopes, oldest first. (With none ever kept, this touches nothing.)
+    static func padEnvelopes() -> [PadEnvelope] {
+        guard let url = padEnvelopesURL, FileManager.default.fileExists(atPath: url.path) else { return [] }
+        return withPadEnvelopeLock { readPadEnvelopes() }
+    }
+
+    /// Keeps an envelope for the app. False if this message is already kept (a second copy).
+    @discardableResult
+    static func keepPadEnvelope(_ envelope: PadEnvelope) -> Bool {
+        withPadEnvelopeLock {
+            var envelopes = readPadEnvelopes()
+            guard !envelopes.contains(where: { $0.key == envelope.key }) else { return false }
+            envelopes.append(envelope)
+            writePadEnvelopes(Array(envelopes.suffix(maxPadEnvelopes)))
+            return true
+        }
+    }
+
+    /// Removes the envelopes the app has dealt with, from the file as it is now: one that was
+    /// added since the app read it stays.
+    static func removePadEnvelopes(_ keys: Set<String>) {
+        guard !keys.isEmpty, let url = padEnvelopesURL, FileManager.default.fileExists(atPath: url.path) else { return }
+        withPadEnvelopeLock {
+            let envelopes = readPadEnvelopes()
+            let left = envelopes.filter { !keys.contains($0.key) }
+            if left.count != envelopes.count { writePadEnvelopes(left) }
+        }
     }
 
     /// The name on a relayed CARD message (contact details after face-to-face pairing), if that's
@@ -459,7 +640,11 @@ enum RelayInbox {
         if seen.count > 1000 {
             for (key, _) in seen.sorted(by: { $0.value.date < $1.value.date }).prefix(seen.count - 1000) { seen[key] = nil }
         }
-        if let data = try? JSONEncoder().encode(seen) { try? data.write(to: url, options: .atomic) }
+        // Sender and message IDs with dates: who talked and when, so out of backups as well.
+        if let data = try? JSONEncoder().encode(seen) {
+            try? data.write(to: url, options: .atomic)
+            excludeFromBackup(url)
+        }
     }
 
     private static var pushedURL: URL? { container?.appendingPathComponent("pushed-packets.json") }
@@ -488,22 +673,41 @@ enum RelayInbox {
 
     /// A request to join one of our talk groups (someone scanned our group QR code). The app
     /// adds them when it next fetches the relay; the extension can only say so.
-    static func containsJoinRequest(_ payload: Data) -> Bool {
+    static func containsJoinRequest(_ payload: Data, with sync: WatchSync?) -> Bool {
         guard let packets = try? Relay.decode(payload) else { return false }
-        return packets.contains { (try? PacketHeader(packet: $0))?.type == .groupJoin }
+        // Join requests are shielded with a join code's key, which the snapshot doesn't carry;
+        // anything nothing of ours opens is reported as a possible request.
+        guard let sync else { return true }
+        return packets.contains { sync.unshield($0) == nil }
+    }
+
+    // MARK: - One-time keys used here (the app deletes them)
+
+    private static var usedKeysURL: URL? { container?.appendingPathComponent("used-one-time-keys.json") }
+
+    /// A one-time prekey opened a message here; the app deletes its private half on its next run.
+    static func noteOneTimeKeyUsed(_ id: UInt32) {
+        guard let url = usedKeysURL else { return }
+        var ids = (try? JSONDecoder().decode([UInt32].self, from: Data(contentsOf: url))) ?? []
+        guard !ids.contains(id) else { return }
+        ids.append(id)
+        if let data = try? JSONEncoder().encode(ids) { try? data.write(to: url, options: .atomic) }
+    }
+
+    /// The one-time keys used since last asked, cleared.
+    static func takeUsedOneTimeKeys() -> [UInt32] {
+        guard let url = usedKeysURL, let data = try? Data(contentsOf: url) else { return [] }
+        try? FileManager.default.removeItem(at: url)
+        return (try? JSONDecoder().decode([UInt32].self, from: data)) ?? []
     }
 
     /// The talk group a relayed GROUP_INVITE adds us to, and who sent it.
     static func groupInvite(in payload: Data, with sync: WatchSync) -> (group: String, from: String)? {
         guard let local = try? LocalIdentity(signingSeed: sync.signingSeed, keyAgreementSeed: sync.keyAgreementSeed),
               let packets = try? Relay.decode(payload) else { return nil }
-        let prekeys = sync.prekeys
-        var processor = PacketProcessor(local: local, agreement: local.keyAgreement(prekeys: { prekeys }))
+        var processor = PacketProcessor(local: local, agreement: sync.keyAgreement(local))
         for packet in packets {
-            guard let inbound = try? processor.process(
-                packet, maxAge: Relay.lifetime,
-                channelLookup: { id in sync.channels.first { $0.id == id } },
-                memberLookup: { id in sync.contacts.first { $0.senderID == id }?.identity }),
+            guard let inbound = sync.open(packet, processor: &processor),
                   case .groupInvite(let invite) = inbound.message else { continue }
             let from = sync.contacts.first { $0.senderID == inbound.header.senderID }?.name ?? "Someone"
             return (invite.name, from)
@@ -514,13 +718,9 @@ enum RelayInbox {
     static func cardSender(in payload: Data, with sync: WatchSync) -> String? {
         guard let local = try? LocalIdentity(signingSeed: sync.signingSeed, keyAgreementSeed: sync.keyAgreementSeed),
               let packets = try? Relay.decode(payload) else { return nil }
-        let prekeys = sync.prekeys
-        var processor = PacketProcessor(local: local, agreement: local.keyAgreement(prekeys: { prekeys }))
+        var processor = PacketProcessor(local: local, agreement: sync.keyAgreement(local))
         for packet in packets {
-            guard let inbound = try? processor.process(
-                packet, maxAge: Relay.lifetime,
-                channelLookup: { id in sync.channels.first { $0.id == id } },
-                memberLookup: { id in sync.contacts.first { $0.senderID == id }?.identity }),
+            guard let inbound = sync.open(packet, processor: &processor),
                   case .card(let card) = inbound.message else { continue }
             return card.name
         }
@@ -577,6 +777,8 @@ enum RelayInbox {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
+        // The folder is marked already; this is plain audio, so the file is marked as well.
+        excludeFromBackup(url)
         return file
     }
 }

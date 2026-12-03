@@ -12,6 +12,7 @@ struct FacePairView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var pairing = OrbitPairingSession()
     @State private var savedBrightness: CGFloat?
+    @State private var cameraDenied = CameraAccessNotice.isDenied
 
     var body: some View {
         ZStack {
@@ -34,17 +35,26 @@ struct FacePairView: View {
                         .lineLimit(1)
                 }
                 .padding(.horizontal, 14)
-                GeometryReader { geo in
-                    OrbitDisplay(pairing: pairing, diameter: min(geo.size.width - 12, geo.size.height))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if cameraDenied {
+                    CameraAccessNotice(what: "the optical handshake")
+                        .padding(18)
+                } else {
+                    GeometryReader { geo in
+                        OrbitDisplay(pairing: pairing, diameter: min(geo.size.width - 12, geo.size.height))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    OrbitStepsPanel(pairing: pairing, groupName: group?.name) { dismiss() }
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 10)
                 }
-                OrbitStepsPanel(pairing: pairing, groupName: group?.name) { dismiss() }
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 10)
             }
         }
         .preferredColorScheme(.dark)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            cameraDenied = CameraAccessNotice.isDenied   // the system's own prompt was just answered
+        }
         .onAppear {
+            guard !cameraDenied else { return }
             UIApplication.shared.isIdleTimerDisabled = true
             savedBrightness = UIScreen.main.brightness
             UIScreen.main.brightness = 0.8
@@ -53,6 +63,7 @@ struct FacePairView: View {
             // phone closes before this one sees its confirmation. Group invites wait for that.
             pairing.onGotCard = { card in model.engine.addFacePaired(card) }
             pairing.onPaired = { card in
+                model.engine.faceVerified(card.id)
                 if let groupID { model.engine.addMember(card.id, toGroup: groupID) }
             }
             model.engine.faceCard { card in

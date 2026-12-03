@@ -11,12 +11,15 @@ struct TalkOrb: View {
     /// Outer diameter, rings included.
     var diameter: CGFloat = 300
     var pressed = false
+    /// Everyone on the channel has a post-quantum link (protocol 2): the mic becomes a quantum lock.
+    var quantumSafe = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var spin = SpinClock()
 
     private var orbSize: CGFloat { diameter * 0.667 }
     private var hot: Bool { mode == .transmitting }
+    private var ringsTurning: Bool { pressed || mode == .transmitting || mode == .receiving }
 
     private var spinPeriod: Double {
         switch mode {
@@ -52,7 +55,9 @@ struct TalkOrb: View {
     }
 
     private var rings: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { timeline in
+        // The rings turn only while something is happening (pressed, talking, listening): a
+        // 30 fps redraw on an idle screen is a steady drain for nothing.
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion || !ringsTurning)) { timeline in
             // Turns so far, advanced at the current speed, so changing speed (idle → talking)
             // never makes the rings jump, and the slower inner ring never snaps back at a lap.
             let turns = reduceMotion ? 0 : spin.advance(to: timeline.date, period: spinPeriod)
@@ -123,14 +128,25 @@ struct TalkOrb: View {
 
     private var label: some View {
         VStack(spacing: orbSize * 0.04) {
-            Image(systemName: iconName)
-                .font(.system(size: orbSize * 0.2, weight: .medium))
+            if quantumSafe && mode != .receiving {
+                QuantumLock(size: orbSize * 0.2, charging: mode == .transmitting, color: textColor)
+            } else {
+                Image(systemName: iconName)
+                    .font(.system(size: orbSize * 0.2, weight: .medium))
+            }
             Text(caption)
-                .font(NX.label(max(10, orbSize * 0.065), .bold))
-                .tracking(orbSize * 0.016)
+                .font(NX.label(max(12, orbSize * 0.078), .bold))
+                .tracking(orbSize * 0.012)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                // A faint light edge keeps the dark text crisp on the bright gel.
+                .shadow(color: .white.opacity(0.75), radius: 0.6)
+                .shadow(color: .white.opacity(0.35), radius: 3)
         }
-        .foregroundStyle(hot ? Color(hex: 0x012A44) : NX.ink)
+        .foregroundStyle(textColor)
     }
+
+    private var textColor: Color { hot ? Color(hex: 0x00182B) : Color(hex: 0x011526) }
 
     private var iconName: String {
         switch mode {
@@ -195,5 +211,104 @@ final class SpinClock {
         }
         last = now
         return turns
+    }
+}
+
+/// A padlock with two electron orbits around it: the link is post-quantum. While talking, the
+/// electrons spin up ("charging") and their orbits glow; afterwards they coast back down.
+struct QuantumLock: View {
+    var size: CGFloat
+    /// Transmitting: accelerate.
+    var charging = false
+    var color: Color = NX.ink
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var clock = OrbitClock()
+
+    var body: some View {
+        // The electrons keep orbiting slowly at rest (a still lock looks broken); 30 fps is
+        // plenty for that, 60 while they're charging.
+        TimelineView(.animation(minimumInterval: charging ? 1 / 60 : 1 / 30, paused: reduceMotion)) { timeline in
+            let state = reduceMotion ? (phase: 0.0, energy: charging ? 1.0 : 0.0, precession: 0.0)
+                                     : clock.advance(to: timeline.date, charging: charging)
+            ZStack {
+                Image(systemName: charging ? "lock.fill" : "lock")
+                    .font(.system(size: size * 0.62, weight: .bold))
+                    .foregroundStyle(color)
+                // Square, with room for the glow: an orbit can turn to any angle, vertical included.
+                // (Larger than the layout frame below; frames don't clip, so it just overhangs.)
+                Canvas { context, canvas in
+                    draw(in: &context, size: canvas, phase: state.phase, energy: state.energy, precession: state.precession)
+                }
+                .frame(width: size * 1.9, height: size * 1.9)
+                .allowsHitTesting(false)
+            }
+        }
+        .frame(width: size * 1.45, height: size * 1.15)
+        .accessibilityLabel("Post-quantum link")
+    }
+
+    private func draw(in context: inout GraphicsContext, size canvas: CGSize, phase: Double, energy: Double, precession: Double) {
+        let center = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
+        let a = size * 0.68, b = size * 0.25
+        let line = max(1, size * 0.055)
+        // The orbit planes precess while charging, and park as an X (±45°) at rest.
+        if energy > 0.05 { context.addFilter(.shadow(color: NX.cyan.opacity(0.9 * energy), radius: size * 0.12 * energy)) }
+        for (i, tilt) in [-45.0, 45.0].enumerated() {
+            let angle = Angle.degrees(tilt + (i == 0 ? precession : -precession))
+            let transform = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: angle.radians)
+            let orbit = Path(ellipseIn: CGRect(x: -a, y: -b, width: 2 * a, height: 2 * b)).applying(transform)
+            context.stroke(orbit, with: .color(color.opacity(0.55 + 0.45 * energy)), lineWidth: line * (1 + 0.4 * energy))
+            // The electron, with a trail that lengthens as it speeds up.
+            // Both electrons go round clockwise, a quarter turn apart: when one is at the top or
+            // bottom of its orbit the other is halfway along, so they never peak together.
+            let start = (phase + Double(i) * 0.25) * 2 * .pi
+            let trail = 1 + Int(6 * energy)
+            for k in 0..<trail {
+                let t = start - Double(k) * 0.16
+                let point = CGPoint(x: a * cos(CGFloat(t)), y: b * sin(CGFloat(t))).applying(transform)
+                let r = size * 0.085 * (1 - Double(k) / Double(trail + 1))
+                let dot = Path(ellipseIn: CGRect(x: point.x - r, y: point.y - r, width: 2 * r, height: 2 * r))
+                context.fill(dot, with: .color((k == 0 ? color : NX.cyan).opacity(1 - Double(k) / Double(trail + 1))))
+            }
+        }
+    }
+}
+
+/// Electron phase with momentum: spins up quickly while charging, coasts down gently after.
+final class OrbitClock {
+    static let idleSpeed = 0.18   // turns per second
+    static let chargedSpeed = 10.4   // four times the old peak; rest is unchanged
+    private var phase: Double = 0
+    private var speed = OrbitClock.idleSpeed
+    private var last: Date?
+
+    /// How far the orbit planes have turned, in degrees. They turn only with the energy above
+    /// rest, and settle on the nearest multiple of 90° as the electrons slow, so the two orbits
+    /// come to rest as an X.
+    private var precession: Double = 0
+
+    func advance(to now: Date, charging: Bool) -> (phase: Double, energy: Double, precession: Double) {
+        if let last {
+            let dt = min(max(0, now.timeIntervalSince(last)), 0.25)
+            let target = charging ? Self.chargedSpeed : Self.idleSpeed
+            // A long, gradual spin-up (top speed after about eight seconds) and an equally
+            // gradual coast back down once the transmission ends.
+            let tau = charging ? 2.8 : 2.8
+            speed += (target - speed) * (1 - exp(-dt / tau))
+            phase += speed * dt
+            if phase >= 1000 { phase -= 1000 }
+            let energy = min(1, max(0, (speed - Self.idleSpeed) / (Self.chargedSpeed - Self.idleSpeed)))
+            // Turn with the charge; as it fades, ease onto the nearest X.
+            precession += energy * 40 * dt
+            if energy < 0.35 {
+                let park = (precession / 90).rounded() * 90
+                precession += (park - precession) * (1 - exp(-dt / 0.8)) * (1 - energy / 0.35)
+            }
+            if precession >= 3600 { precession -= 3600 }
+        }
+        last = now
+        let energy = (speed - Self.idleSpeed) / (Self.chargedSpeed - Self.idleSpeed)
+        return (phase, min(1, max(0, energy)), precession)
     }
 }

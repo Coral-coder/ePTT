@@ -36,6 +36,12 @@ struct RootView: View {
         .fullScreenCover(isPresented: Binding(get: { model.needsOnboarding }, set: { _ in })) {
             OnboardingView()
         }
+        // Notifications are asked for once there's a name: right after onboarding for someone
+        // new, and at once for everyone else (their snapshot arrives with the name confirmed).
+        .onAppear { if model.snapshot.settings.nameConfirmed { NotificationPermission.requestIfNeeded() } }
+        .onChange(of: model.snapshot.settings.nameConfirmed) { confirmed in
+            if confirmed { NotificationPermission.requestIfNeeded() }
+        }
         .preferredColorScheme(.dark)
         .tint(NX.cyan)
     }
@@ -106,6 +112,12 @@ struct JoinRequestView: View {
                     .buttonStyle(NXButtonStyle(kind: .gel))
                 Button("DON'T LET IN") { model.engine.answerJoinRequest(request.id, allow: false) }
                     .buttonStyle(NXButtonStyle(kind: .glass))
+                Button("Block them") { model.engine.blockJoinRequest(request.id) }
+                    .font(NX.label(14, .semibold))
+                    .foregroundStyle(NX.textMuted)
+                    .buttonStyle(.plain)
+                    .frame(minHeight: 44)
+                    .accessibilityHint("Turns them down for good and drops anything they send")
             }
             .padding(.horizontal, 26)
             .padding(.bottom, 30)
@@ -371,7 +383,9 @@ struct TalkView: View {
     // MARK: Orb
 
     private func orb(diameter: CGFloat) -> some View {
-        TalkOrb(mode: orbMode, diameter: diameter, pressed: pressed)
+        TalkOrb(mode: orbMode, diameter: diameter, pressed: pressed,
+                quantumSafe: (orbTarget.flatMap { id in model.snapshot.channels.first { $0.id == id } } ?? model.selectedChannel)
+                    .map(model.isQuantumSafe) ?? false)
             .contentShape(Circle())
             .modifier(HoldToTalk(onPress: {
                 guard model.selectedChannel != nil || orbTarget != nil else { return }
@@ -422,6 +436,14 @@ struct TalkView: View {
                         model.engine.sendCallAlert(to: peer)
                     } label: {
                         Label("CALL ALERT", systemImage: "bell")
+                    }
+                    .buttonStyle(NXButtonStyle(kind: .glass))
+                    .frame(maxWidth: 220)
+                } else if model.snapshot.channels.isEmpty {
+                    Button {
+                        model.tab = .pair
+                    } label: {
+                        Label("ADD A CONTACT", systemImage: "person.badge.plus")
                     }
                     .buttonStyle(NXButtonStyle(kind: .glass))
                     .frame(maxWidth: 220)

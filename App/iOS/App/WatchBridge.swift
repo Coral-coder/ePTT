@@ -47,13 +47,21 @@ final class WatchBridge: NSObject {
 
     /// Hands the watch what it needs to work on its own. Only the newest sync matters, so
     /// older queued ones are cancelled.
-    func sendSync(_ sync: WatchSync) {
-        guard let session, session.activationState == .activated, session.isWatchAppInstalled,
-              let data = try? JSONEncoder().encode(sync) else { return }
+    func sendSync(_ data: Data) {
+        guard let session, session.activationState == .activated, session.isWatchAppInstalled else { return }
         for transfer in session.outstandingUserInfoTransfers where transfer.userInfo[WatchProtocol.sync] != nil {
             transfer.cancel()
         }
         session.transferUserInfo([WatchProtocol.sync: data])
+    }
+
+    /// "Standalone watch" turned off: the watch deletes what it holds. Pending syncs are dropped.
+    func sendWipe() {
+        guard let session, session.activationState == .activated, session.isWatchAppInstalled else { return }
+        for transfer in session.outstandingUserInfoTransfers where transfer.userInfo[WatchProtocol.sync] != nil {
+            transfer.cancel()
+        }
+        session.transferUserInfo([WatchProtocol.wipe: true])
     }
 
     /// This phone took over: tell the watch now if it's reachable, and queue it otherwise.
@@ -117,6 +125,9 @@ extension WatchBridge: WCSessionDelegate {
             engine?.watchClaimed(at: Date(timeIntervalSince1970: at))
         }
         if userInfo[WatchProtocol.handBack] != nil { engine?.watchHandedBack() }
+        if let used = userInfo[WatchProtocol.usedOneTimeKeys] as? [Int] {
+            engine?.oneTimeKeysUsedOnWatch(used.compactMap { UInt32(exactly: $0) })
+        }
     }
 
     func session(_ session: WCSession, didReceiveMessageData messageData: Data) {

@@ -45,7 +45,7 @@
 	<key>EPTTKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)$(EPTT_BUNDLE_ID).shared</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
-	<false/>
+	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>NXTPTT uses Bluetooth to talk to nearby phones when there is no network.</string>
 	<key>NSBonjourServices</key>
@@ -55,7 +55,7 @@
 		<string>_chirp-ptt._udp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>NXTPTT uses the camera to scan contact codes.</string>
+	<string>NXTPTT uses the camera to read the other phone's screen during the optical handshake, and to scan talk-group codes.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>NXTPTT talks directly to nearby devices on your network, with no server in between.</string>
 	<key>NSMicrophoneUsageDescription</key>

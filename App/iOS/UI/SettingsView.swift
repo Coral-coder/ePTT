@@ -11,6 +11,13 @@ struct SettingsView: View {
 
     private var settings: Settings { model.snapshot.settings }
 
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info["CFBundleVersion"] as? String ?? "?"
+        return "\(version) (\(build))"
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -62,7 +69,7 @@ struct SettingsView: View {
                 .nxRows()
 
                 Section("Sounds") {
-                    NavigationLink("Nextel sounds") { SoundsView() }
+                    NavigationLink("Chirp sounds") { SoundsView() }
                 }
                 .nxRows()
 
@@ -71,6 +78,15 @@ struct SettingsView: View {
                         .disabled(!model.snapshot.relayAvailable)
                 } footer: {
                     Text("If someone can't be reached directly, NXTPTT leaves the encrypted transmission in iCloud for up to 24 hours and deletes it once delivered. Apple only ever sees encrypted data. Requires being signed in to iCloud.")
+                }
+                .nxRows()
+
+                Section {
+                    Button("Erase received audio now", role: .destructive) { model.engine.burnReceivedAudio() }
+                } header: {
+                    Text("Privacy")
+                } footer: {
+                    Text("Messages are decrypted only to play. Lock-screen sounds are deleted 10 minutes after they arrive, and a replayable message after an hour; this erases both now. The app hides its screen in the app switcher and while the screen is recorded or mirrored.")
                 }
                 .nxRows()
 
@@ -98,6 +114,33 @@ struct SettingsView: View {
                 }
                 .nxRows()
 
+                Section {
+                    NavigationLink {
+                        BlockedView()
+                    } label: {
+                        LabeledContent("Blocked people", value: model.snapshot.blocked.isEmpty ? "None" : "\(model.snapshot.blocked.count)")
+                    }
+                } header: {
+                    Text("Safety")
+                } footer: {
+                    Text("Block someone from their contact page, or from their request to join your talk group. Nothing a blocked person sends reaches this phone, and they can't add you back.")
+                }
+                .nxRows()
+
+                Section {
+                    Link(destination: SupportLinks.support) { Label("Support site", systemImage: "questionmark.circle") }
+                    Link(destination: SupportLinks.privacy) { Label("Privacy policy", systemImage: "hand.raised") }
+                    if let url = SupportLinks.problemURL {
+                        Link(destination: url) { Label("Report a problem", systemImage: "envelope") }
+                    }
+                    LabeledContent("Version", value: appVersion)
+                } header: {
+                    Text("Help")
+                } footer: {
+                    Text("Support mail goes to \(SupportLinks.email). NXTPTT has no accounts and keeps no record of what anyone said, so say what you can in the mail.")
+                }
+                .nxRows()
+
                 Section("Status") {
                     LabeledContent("Push to Talk", value: model.snapshot.pushToTalkAvailable ? "Ready" : "Unavailable")
                     LabeledContent("Background wake", value: model.snapshot.wakeAvailable ? "Enabled" : "No push key installed")
@@ -118,24 +161,6 @@ struct SettingsView: View {
                     ForEach(model.snapshot.candidates, id: \.self) { candidate in
                         Text(candidate.description).font(.caption.monospaced())
                     }
-                }
-                .nxRows()
-
-                Section {
-                    ShareLink(item: ShareAppView.link,
-                              subject: Text("NXTPTT"),
-                              message: Text("Get NXTPTT on TestFlight so we can talk:")) {
-                        Label("Share NXTPTT", systemImage: "square.and.arrow.up")
-                    }
-                    NavigationLink {
-                        ShareAppView()
-                    } label: {
-                        Label("Show download QR code", systemImage: "qrcode")
-                    }
-                } header: {
-                    Text("Invite someone")
-                } footer: {
-                    Text("Sends the TestFlight link so they can install NXTPTT.")
                 }
                 .nxRows()
             }
@@ -240,45 +265,47 @@ struct PushKeyView: View {
     }
 }
 
-/// The TestFlight link as a big QR code, for someone standing next to you.
-struct ShareAppView: View {
-    static let link = URL(string: "https://testflight.apple.com/join/Uz9Gks2E")!
+/// Settings › Blocked people: who's blocked, and Unblock.
+struct BlockedView: View {
+    @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        ZStack {
-            GridBackground(horizon: 0.9, energy: 0.7, moving: false)
-            VStack(spacing: 18) {
-                Text("Scan with the Camera app to get NXTPTT")
-                    .font(NX.label(16, .semibold))
-                    .foregroundStyle(NX.text)
-                    .multilineTextAlignment(.center)
-                if let image = QRCode.image(for: ShareAppView.link.absoluteString) {
-                    Image(uiImage: image)
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(16)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        .frame(maxWidth: 300)
-                        .accessibilityLabel("QR code for the NXTPTT TestFlight link")
+        Form {
+            if model.snapshot.blocked.isEmpty {
+                Section {
+                    Text("Nobody is blocked.")
+                        .font(NX.body(15))
+                        .foregroundStyle(NX.textDim)
+                } footer: {
+                    Text("To block someone, open their contact page, or use Block on their request to join your talk group.")
                 }
-                Text(ShareAppView.link.absoluteString)
-                    .font(NX.body(13))
-                    .foregroundStyle(NX.textDim)
-                    .textSelection(.enabled)
-                ShareLink(item: ShareAppView.link, subject: Text("NXTPTT"),
-                          message: Text("Get NXTPTT on TestFlight so we can talk:")) {
-                    Text("SHARE LINK")
+                .nxRows()
+            } else {
+                Section {
+                    ForEach(model.snapshot.blocked.sorted { $0.date > $1.date }) { person in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(person.name)
+                                    .font(NX.label(16, .semibold))
+                                    .foregroundStyle(NX.text)
+                                Text("Blocked \(person.date.formatted(.relative(presentation: .named)))")
+                                    .font(NX.body(13))
+                                    .foregroundStyle(NX.textDim)
+                            }
+                            Spacer()
+                            Button("Unblock") { model.engine.unblock(person.id) }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                } footer: {
+                    Text("Nothing a blocked person sends reaches this phone, by any path, and they can't add you back. Unblocking doesn't add them back either: they'd need to pair with you again, or send you their link.")
                 }
-                .buttonStyle(NXButtonStyle(kind: .gel))
-                Spacer(minLength: 0)
+                .nxRows()
             }
-            .padding(.horizontal, 26)
-            .padding(.top, 20)
         }
+        .nxForm()
         .clearsTabBar()
-        .navigationTitle("Get NXTPTT")
+        .navigationTitle("Blocked people")
         .navigationBarTitleDisplayMode(.inline)
-        .preferredColorScheme(.dark)
     }
 }

@@ -1,14 +1,16 @@
 # NXTPTT Architecture
 
-NXTPTT is a Nextel-style push-to-talk app for iPhone and Apple Watch (Android and
-Wear OS later). Its hard requirements shape everything below:
+NXTPTT is a Nextel-style push-to-talk app for iPhone, iPad and Apple Watch
+(iOS 26 / watchOS 26; Android and Wear OS later). Its hard requirements shape
+everything below:
 
 1. **No server of our own.** No signaling server, no relay, no database.
 2. **End-to-end encrypted** direct channels and talk groups.
 3. **Receive in the background.** A locked phone in your pocket must chirp
    when someone keys up.
 4. **Cross-platform wire protocol.** Android/Wear OS must be able to implement
-   the same protocol later ([PROTOCOL.md](PROTOCOL.md)).
+   the same protocol later ([PROTOCOL.md](PROTOCOL.md), version 2; the threat
+   model is in [SECURITY.md](SECURITY.md)).
 
 ## The honest constraint: iOS background execution
 
@@ -32,19 +34,22 @@ APNs needs a JWT signed with an Apple Developer `.p8` key. Normally only a
 server holds that key. Here every phone in your group holds it. It gets there
 in one of two ways:
 
-- **Shared in the app (default).** One person enters the key once, and the app
-  shows it as a QR code or link that friends scan. The key lives in each
-  phone's Keychain and is **never inside the published IPA**. This matters for
-  ad-hoc distribution from a public GitHub Pages site, where anyone can
-  download the IPA.
-- **Bundled at build time.** This is opt-in, for private builds only
-  ([SETUP.md](SETUP.md)).
+- **Bundled at build time (every public build).** The TestFlight workflow puts
+  the key in every build it uploads, so two strangers who install from the
+  App Store can wake each other's phones with no setup. The key can be
+  rotated ([SETUP.md](SETUP.md)).
+- **Shared in the app.** For development builds without a bundled key, one
+  person enters the key once, and the app shows it as a QR code or link that
+  friends scan (**Contacts → + → Join a group**). The key then lives in each
+  phone's Keychain. Ad-hoc builds from GitHub Pages leave the key out unless
+  the repository variable `BUNDLE_APNS_KEY` is set.
 
 What someone who obtains the key can and cannot do:
 
 - **Can:** send pushes to NXTPTT users whose push tokens they know, which could
-  wake their phones. Tokens travel only inside encrypted NXTPTT traffic and in
-  contact QR codes.
+  wake their phones, and put text on the lock screen under the app's name.
+  Tokens travel only inside encrypted NXTPTT traffic and in signed contact
+  cards.
 - **Cannot:** read or inject audio. Every wake payload and voice frame is
   encrypted and authenticated with channel keys the attacker does not have.
   A forged wake fails to decrypt, and the app clears it straight away.
@@ -58,11 +63,12 @@ without touching anything else.
 
 ## Distribution
 
-The target is **ad-hoc distribution from GitHub Pages**. A GitHub Actions
-workflow signs an ad-hoc IPA and publishes an `itms-services` install page.
-Only devices whose UDIDs are registered in the Apple Developer account can
-install it, up to 100 iPhones per year. Because this path skips App Store
-review, bundling the push key into private builds is a reasonable option.
+The public app ships through **TestFlight and the App Store**, built by the
+TestFlight workflow from `main` ([SETUP.md](SETUP.md)). **Ad-hoc distribution
+from GitHub Pages** remains for private builds: a GitHub Actions workflow signs
+an ad-hoc IPA and publishes an `itms-services` install page. Only devices whose
+UDIDs are registered in the Apple Developer account can install it, up to 100
+iPhones per year.
 
 ## System overview
 
@@ -104,17 +110,26 @@ port reimplements `EPTTCore` in Kotlin and must pass the same vectors.
   synced.
 - **Identity ID** = first 16 bytes of `SHA-256(signing public key)`. The wire
   uses the first 8 bytes as the **sender ID**.
-- You add a contact by scanning their **contact card** QR code (or opening an
-  `eptt:` link). The card is signed and holds a name, both public keys, push
-  tokens and network candidates. Trust is established in person or over a
-  channel you already trust. There is no directory, by design.
-- Safety number: both users can compare a short fingerprint of their two keys.
+- You add a contact in person with the **optical handshake** (PROTOCOL.md
+  §12): each phone shows an animated code that the other's front camera reads,
+  both exchange signed **contact cards**, and the contact is verified once both
+  phones confirm. Or you open their `nxtptt://contact/…` (or `eptt://`) link,
+  which adds them as unverified. The card is signed and holds a name, both
+  public keys, push tokens and network candidates. There is no directory, by
+  design. QR codes are used only for talk-group join codes and the push key.
+- Safety number: both users can compare a short fingerprint of their two keys;
+  the handshake shows it as a 6-digit code on both phones.
+- Once two devices on the current build are in contact they run a hybrid
+  ML-KEM-1024 + X25519 key exchange (PROTOCOL.md §5.3), rekeyed daily while
+  the app is open. Until that link is up, a contact on an older build is
+  spoken to in protocol 1 and shown with an "OLDER APP" badge; after it, the
+  app uses protocol 2 for good (PROTOCOL.md §10.1).
 
 ## Channels
 
 | Kind | Key | Channel ID |
 | --- | --- | --- |
-| **Direct** (1:1, Nextel "private call") | HKDF over the X25519 static-static shared secret | Derived from both identity IDs, so both sides compute the same ID without talking |
+| **Direct** (1:1, Nextel "private call") | HKDF over the X25519 static-static shared secret (epoch 0), then the daily hybrid ML-KEM-1024 + X25519 session ratchet (PROTOCOL.md §5.3) | Derived from both identity IDs, so both sides compute the same ID without talking |
 | **Talk group** | Random 32-byte key made by the group's creator, versioned by an **epoch** | Random 16 bytes |
 
 The creator sends a group invite over each member's direct channel. The invite
@@ -170,10 +185,10 @@ ID). The loser stops, hears a bonk and starts receiving. See
 | Path | Works for | Notes |
 | --- | --- | --- |
 | **Bonjour + AWDL** (`includePeerToPeer`) | Nearby iPhones with no Wi-Fi or cell service at all | Like the old Nextel Direct Talk. Discovery is automatic. |
-| **Bluetooth / MultipeerConnectivity** (`NearbyTransport`) | Nearby iPhones, iPads and Macs, including with Wi-Fi switched off | iOS picks Bluetooth, peer-to-peer Wi-Fi or the LAN. The session is unencrypted on purpose, because every packet is already sealed end to end. |
+| **Bluetooth / MultipeerConnectivity** (`NearbyTransport`) | Nearby iPhones and iPads, including with Wi-Fi switched off | iOS picks Bluetooth, peer-to-peer Wi-Fi or the LAN. The session is unencrypted on purpose, because every packet is already sealed end to end. |
 | **Same LAN** (Bonjour/mDNS) | Any devices on one Wi-Fi network | Works cross-platform, Android included |
 | **IPv6 global addresses** | Most US and EU carriers hand out IPv6 | Carrier firewalls often drop unsolicited inbound traffic, so both sides send (hole punching) |
-| **Public IPv4 via STUN** | Both sides behind NAT | Uses a public STUN server (Google's by default) to learn the public mapping. STUN only reflects your address, it is not a relay. Fails on symmetric or carrier-grade NAT. |
+| **Public IPv4 via STUN** | Both sides behind NAT | Asks public STUN servers (Google's and Cloudflare's) for the public mapping. STUN only reflects your address, it is not a relay. Fails on symmetric or carrier-grade NAT. |
 | **Overlay networks** (Tailscale, ZeroTier, WireGuard) | Everything, including strict NATs | Add a static candidate to your contact card. The overlay handles NAT for you. |
 
 **Signaling travels through APNs.** The WAKE push carries the talker's
@@ -210,9 +225,9 @@ The **Activity** tab shows which route each transmission took.
   encoder, the app falls back to 16 kHz PCM. The codec sits behind the
   `VoiceEncoder`/`VoiceDecoder` protocols, so libopus can replace it.
 - `JitterBuffer` targets a playout delay of about 80 ms. It reorders frames,
-  drops duplicates and signals gaps for packet-loss concealment (silence in
-  v1).
-- The Nextel sounds are synthesized at run time; no audio assets ship with the app.
+  drops duplicates and signals gaps for packet-loss concealment (currently
+  silence).
+- The chirp sounds are synthesized at run time; no audio assets ship with the app.
   - **Chirp:** built from its published iDEN spec, a tone at 1800 Hz (or the
     911 Hz variant) played 24 ms on, 24 off, 24 on, 24 off, 48 on. It plays
     when you get the floor and when a call comes in.
@@ -220,7 +235,7 @@ The **Activity** tab shows which route each transmission took.
   - **Call alert:** a run of chirps.
   - **Roger beep:** optional and off by default, because Nextel had none.
   - **Your own recordings:** users can import a file for any sound in
-    Settings → Nextel sounds.
+    Settings → Chirp sounds.
 
 ## Apple Watch
 
@@ -250,9 +265,9 @@ Wi-Fi.
 
 ## Android and Wear OS (future)
 
-- **Protocol:** implement PROTOCOL.md in Kotlin, using Tink or libsodium for
-  X25519, Ed25519, HKDF and ChaCha20-Poly1305, and pass `tools/reference`'s
-  vectors.
+- **Protocol:** implement PROTOCOL.md (version 2) in Kotlin, with libraries for
+  AES-256-GCM, HKDF-SHA-384, X25519, Ed25519 and ML-KEM-1024, and pass
+  `tools/reference`'s vectors.
 - **Background:** Android allows a foreground service (type `microphone` /
   `connectedDevice`) with a persistent notification, so an Android device
   can stay online without any push service.
@@ -268,24 +283,31 @@ Wi-Fi.
 
 ## Security summary
 
-| Property | v1 | Notes |
+The full threat model, key hierarchy and limits are in [SECURITY.md](SECURITY.md);
+this table is the short version for protocol 2.
+
+| Property | Protocol 2 | Notes |
 | --- | --- | --- |
-| Confidentiality and integrity of voice and control | ✅ ChaCha20-Poly1305 | Header is AAD |
-| Fresh session keys | ✅ A random key per burst, wrapped to each recipient with a one-time ephemeral X25519 key | PROTOCOL.md §6.2 |
-| Forward secrecy | ✅ Signed prekeys rotate daily; old private prekeys are deleted after 7 days | Once deleted, recorded or relayed audio can't be decrypted even with every key on the device. Group invites are sealed the same way. Contacts are added before any prekey is known, so the first burst to a new contact uses their static key. |
-| Talker authentication | ✅ BURST_START is Ed25519-signed and covers the ephemeral key and every envelope | Frames inside a burst are authenticated by the burst key, which every recipient of that burst holds |
+| Confidentiality and integrity of voice and control | ✅ AES-256-GCM, keys from HKDF-SHA-384 | Header is encrypted too (packet shield, PROTOCOL.md §6.6) |
+| Post-quantum key exchange | ✅ Hybrid ML-KEM-1024 + X25519 per contact, rekeyed daily while the app is open | PROTOCOL.md §5.3. Until it is up, a contact on an older build is spoken to in protocol 1 ("OLDER APP") |
+| Fresh session keys | ✅ A random key per burst, sealed to each recipient's one-time prekey plus the session secret | PROTOCOL.md §6.2 |
+| Forward secrecy | ✅ One-time prekeys are deleted once used; signed prekeys rotate and old ones are deleted; daily epochs expire after 24 h | Once deleted, recorded or relayed audio can't be decrypted even with every key on the device. Group invites are sealed the same way. SECURITY.md §4.1 |
+| Talker authentication | ✅ BURST_START is Ed25519-signed and covers the ephemeral key and every envelope; group packets carry Ed25519 sender signatures | Frames inside a burst are authenticated by the burst key, which every recipient of that burst holds |
 | Replay protection | ✅ Timestamps, a message ID cache, frame indexes per burst | Relayed bursts accept timestamps up to 24 h old |
-| Relay privacy | ✅ Only sealed packets; tags rotate daily; records deleted after delivery or 24 h | Apple sees record sizes and timing |
-| Metadata privacy | ◐ | Apple sees push timing. Bonjour and Multipeer adverts use random names per launch, but packet headers carry the 8-byte sender ID in the clear. |
+| Relay privacy | ✅ Only sealed packets; tags rotate daily; records deleted after delivery or 24 h | Apple and the developer see that a record exists, its size and time and an opaque account id, never the content |
+| Metadata privacy | ◐ Headers encrypted and padded to a few fixed sizes; constant-bitrate Opus | Apple sees push timing, the sender's IP and the recipient's token. The network sees IPs, timing and packet counts. SECURITY.md §4.4 |
+| Independent audit | ✗ Not yet | SECURITY.md §7 says how to report issues |
 
 ## Roadmap
 
-1. **v0.1 (this PR):** core protocol and crypto with vectors; forward
-   secrecy; iOS and iPad app with direct channels and talk groups; nearby
+1. **Shipped (protocol 2, current release):** core protocol and crypto with
+   vectors; hybrid post-quantum key exchange; forward secrecy; iPhone and iPad
+   app with direct channels and talk groups; optical handshake and link pairing;
+   group join codes; group rekey on member removal; block and report; nearby
    (AWDL, Bluetooth), LAN and IPv6/STUN transport; PushToTalk with direct APNs
-   wake; iCloud relay fallback; transfer history; watch; ad-hoc release
-   pipeline.
-2. **v0.2:** group rekey on member removal, Opus packet-loss concealment.
-3. **v0.3:** Android and Wear OS port. Android can use the same CloudKit
+   wake; iCloud relay fallback; transfer history; watch (remote and standalone);
+   TestFlight and ad-hoc release pipelines.
+2. **Next:** Opus packet-loss concealment.
+3. **Later:** Android and Wear OS port. Android can use the same CloudKit
    relay through CloudKit JS web services, or an equivalent shared store.
-4. **Later:** member relaying for large groups.
+   Member relaying for large groups.

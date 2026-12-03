@@ -148,11 +148,99 @@ struct PersistedState: Codable {
     var watchPrimary = false
     /// When this phone last took over; a watch claim older than this is stale.
     var lastPhoneClaim: Date?
+    /// Talk groups we left. An invite for one of these is refused (and answered with another
+    /// GROUP_LEAVE) until we scan the group's code again: otherwise a member who missed the
+    /// leave, or an old invite in the relay, would quietly put us back.
+    var leftGroups: [ChannelID] = []
+    /// People we blocked: nothing from them is accepted on any path, they're out of the groups
+    /// we share, and they can't be added back (by link or by someone's invite) until unblocked.
+    var blocked: [BlockedPerson] = []
+    /// Contacts who reset our secure link from their side: how often, and when last. Shown on
+    /// their page, and the last date limits how soon another reset of theirs is accepted.
+    var linkResets: [LinkResets] = []
+    /// Contacts with a one-time pad (docs/PADLINK.md): what may be known about it outside the
+    /// pad file. Flags, dates and counts only; never a pad byte.
+    var pads: [PadRecord] = []
+}
+
+/// What this phone remembers about a contact's one-time pad outside the pad file
+/// (docs/PADLINK.md §6.1, §7.3). Nothing here is secret: the pad's bytes, cells and keys live
+/// in the pad file alone, which is in no backup and is not shared with the Apple Watch or the
+/// notification extension. This record is what still says "this link is held to the pad" when
+/// that file is gone.
+struct PadRecord: Codable, Equatable {
+    var id: IdentityID
+    /// A first block was stored for this contact. Cleared only by removing the pad or the
+    /// contact: set with no readable pad file, the pad was lost (reinstall, restore).
+    var hasPad = false
+    /// §7.3: from now on this link starts and restarts only through the pad, and carries
+    /// nothing until the pad is mixed into its keys. Stays set when the pad file is lost.
+    var established = false
+    /// Restarts without the pad that this contact's phone asked for and this phone refused
+    /// (often the only sign that their phone lost its pad), and when the last one came.
+    var refusedRestarts = 0
+    var refusedAt: Date?
+    /// We hold no pad, but their phone sent pad fields: it still has one for this link.
+    var peerHoldsPad = false
+    /// When the first block was stored.
+    var made: Date?
+    /// §7.2, the phone whose identity sorts higher: it starts the first mix itself only if
+    /// the link is still not pad-seeded at this time (60 seconds after it could have started).
+    var firstMixAfter: Date?
+    /// §7.2: a pad offer from an epoch past 0 was made. It is not made again by itself; the
+    /// next pairing, a valid pad tag from them, or a reset by hand lets it be tried again.
+    var mixTried = false
+    /// §7.3 rule 5: when this phone last restarted the link by itself.
+    var lastAutoRestart: Date?
+    /// The offer the session had last answered when this pad's first block was stored. If
+    /// that answer named a link cell, it was a cell of an earlier pad (since removed or lost),
+    /// and block indexes start again with a new pad: the tidy-up of §6.3 must not spend the
+    /// new pad's cell of the same name for it. An ID, never a pad byte.
+    var answeredBefore: MessageID?
+
+    init(id: IdentityID) { self.id = id }
+}
+
+extension PadRecord {
+    /// Only the contact has to be readable. A flag that does not decode keeps its default,
+    /// and a record is never dropped whole for one bad field: losing `established` would
+    /// quietly take the link off the pad.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(IdentityID.self, forKey: .id)
+        hasPad = (try? c.decodeIfPresent(Bool.self, forKey: .hasPad)) ?? false
+        established = (try? c.decodeIfPresent(Bool.self, forKey: .established)) ?? false
+        refusedRestarts = (try? c.decodeIfPresent(Int.self, forKey: .refusedRestarts)) ?? 0
+        refusedAt = try? c.decodeIfPresent(Date.self, forKey: .refusedAt)
+        peerHoldsPad = (try? c.decodeIfPresent(Bool.self, forKey: .peerHoldsPad)) ?? false
+        made = try? c.decodeIfPresent(Date.self, forKey: .made)
+        firstMixAfter = try? c.decodeIfPresent(Date.self, forKey: .firstMixAfter)
+        mixTried = (try? c.decodeIfPresent(Bool.self, forKey: .mixTried)) ?? false
+        lastAutoRestart = try? c.decodeIfPresent(Date.self, forKey: .lastAutoRestart)
+        answeredBefore = try? c.decodeIfPresent(MessageID.self, forKey: .answeredBefore)
+    }
 }
 
 struct PeerQuiet: Codable, Equatable {
     var id: IdentityID
     var breaksThrough: Bool
+}
+
+/// A contact started our session over from their side (they lost their state, or tapped Reset
+/// secure link). A reset somebody didn't expect is worth noticing: it is also what a thief of
+/// their identity keys would have to do.
+struct LinkResets: Codable, Equatable {
+    var id: IdentityID
+    var count: Int
+    var last: Date
+}
+
+/// Someone blocked (Settings › Blocked people). The name is what they called themselves when
+/// they were blocked; they're no longer a contact.
+struct BlockedPerson: Codable, Equatable, Identifiable {
+    var id: IdentityID
+    var name: String
+    var date: Date
 }
 
 enum Store {
@@ -182,14 +270,48 @@ enum Store {
             let backup = url.deletingLastPathComponent().appendingPathComponent("eptt-state.unreadable.json")
             try? FileManager.default.removeItem(at: backup)
             try? FileManager.default.copyItem(at: url, to: backup)
+            excludeFromBackup(backup)
             return PersistedState()
         }
     }
 
+    private static let writer = DispatchQueue(label: "app.eptt.store", qos: .utility)
+
+    /// Encodes now (the caller's state is consistent at this moment) and writes on a utility
+    /// queue, so the audio and engine queue never waits on the disk. Writes stay in order.
     static func save(_ state: PersistedState) {
         guard !readFailed, let data = try? JSONEncoder().encode(state) else { return }
-        // Readable after first unlock so a push can wake a locked phone and still load contacts.
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        writer.async {
+            // Readable after first unlock so a push can wake a locked phone and still load contacts.
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            excludeFromBackup(url)
+        }
+    }
+
+    /// Like `save`, but the file is written when this returns, and it says whether that worked.
+    /// For the one case where something is sent that the other side will rely on: the answer to
+    /// a key exchange must be on disk first, or a relaunch forgets keys the other phone now uses.
+    /// It waits its turn behind the writes already queued, so an older state can't land on top.
+    static func saveNow(_ state: PersistedState) -> Bool {
+        guard !readFailed, let data = try? JSONEncoder().encode(state) else { return false }
+        return writer.sync { () -> Bool in
+            do {
+                try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            } catch {
+                return false
+            }
+            excludeFromBackup(url)
+            return true
+        }
+    }
+
+    /// The state holds session and group keys: they stay on this device, never in an iCloud or
+    /// computer backup (the identity keys they belong to don't restore elsewhere anyway).
+    private static func excludeFromBackup(_ file: URL) {
+        var file = file
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? file.setResourceValues(values)
     }
 }
 
@@ -274,6 +396,10 @@ extension PersistedState {
         pendingJoins = (try? c.decodeIfPresent([Data].self, forKey: .pendingJoins)) ?? []
         deniedJoins = (try? c.decodeIfPresent([Data].self, forKey: .deniedJoins)) ?? []
         peerQuiet = (try? c.decodeIfPresent([PeerQuiet].self, forKey: .peerQuiet)) ?? []
+        leftGroups = (try? c.decodeIfPresent([ChannelID].self, forKey: .leftGroups)) ?? []
+        blocked = (try? c.decodeIfPresent(Lossy<BlockedPerson>.self, forKey: .blocked))?.items ?? []
+        linkResets = (try? c.decodeIfPresent(Lossy<LinkResets>.self, forKey: .linkResets))?.items ?? []
+        pads = (try? c.decodeIfPresent(Lossy<PadRecord>.self, forKey: .pads))?.items ?? []
     }
 }
 

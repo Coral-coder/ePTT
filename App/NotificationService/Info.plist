@@ -27,7 +27,7 @@
 	<key>EPTTKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)$(EPTT_BUNDLE_ID).shared</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
-	<false/>
+	<true/>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionPointIdentifier</key>

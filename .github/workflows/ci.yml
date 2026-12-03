@@ -15,20 +15,81 @@ jobs:
           python-version: "3.12"
       - run: pip install cryptography
       - run: python tools/reference/eptt_ref.py --check Packages/EPTTCore/Tests/EPTTCoreTests/Fixtures/vectors.json
+      - run: python tools/reference/padlink_ref.py --check Packages/EPTTCore/Tests/EPTTCoreTests/Fixtures/padlink_vectors.json
 
   core-linux:
     name: EPTTCore tests (Linux)
     runs-on: ubuntu-latest
-    container: swift:6.0-jammy
+    container: swift:6.1-noble
     steps:
       - uses: actions/checkout@v4
       - run: swift test --package-path Packages/EPTTCore
+
+  # The Linux job above runs the package on swift-crypto (BoringSSL). The app ships on CryptoKit,
+  # so the same tests, the ML-KEM known answers included, also run on an iOS simulator.
+  core-apple:
+    name: EPTTCore tests (iOS simulator, CryptoKit)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 26 or later
+        run: |
+          xcode=$(ls -d /Applications/Xcode_2[6-9]*.app /Applications/Xcode_[3-9][0-9]*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$xcode" ]; then
+            echo "::error::No Xcode 26+ on this runner:"; ls -d /Applications/Xcode*.app; exit 1
+          fi
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+      - name: Test on an iOS 26 simulator
+        working-directory: Packages/EPTTCore
+        run: |
+          set -o pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          best = None
+          for runtime, devices in json.load(sys.stdin)["devices"].items():
+              m = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              if not m or int(m.group(1)) < 26:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and d["name"].startswith("iPhone"):
+                      key = (int(m.group(1)), int(m.group(2)))
+                      if best is None or key > best[0]:
+                          best = (key, d["udid"])
+          print(best[1] if best else "")')
+          if [ -z "$device" ]; then
+            echo "::warning::No iOS 26 simulator on this runner; the CryptoKit test run was skipped."
+            xcrun simctl list runtimes
+            exit 0
+          fi
+          scheme=$(xcodebuild -list -json | python3 -c '
+          import json, sys
+          schemes = json.load(sys.stdin)["workspace"]["schemes"]
+          print(next((s for s in schemes if s.endswith("-Package")), schemes[0]))')
+          echo "Scheme $scheme on simulator $device"
+          xcodebuild test -scheme "$scheme" -destination "id=$device" 2>&1 | tee test.log \
+            | grep -E "error:|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)" || true
+          grep -q "TEST SUCCEEDED" test.log
+      - name: Show failures
+        if: failure()
+        working-directory: Packages/EPTTCore
+        run: grep -B2 -A8 -E "error:|failed" test.log | head -300
 
   apple-build:
     name: Build iOS + watchOS apps
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      # ML-KEM (CryptoKit) needs the iOS 26 SDK.
+      - name: Select Xcode 26 or later
+        run: |
+          xcode=$(ls -d /Applications/Xcode_2[6-9]*.app /Applications/Xcode_[3-9][0-9]*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$xcode" ]; then
+            echo "::error::No Xcode 26+ on this runner:"; ls -d /Applications/Xcode*.app; exit 1
+          fi
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
       - run: brew install xcodegen
       - run: xcodegen generate
       - name: Build (simulator, unsigned)

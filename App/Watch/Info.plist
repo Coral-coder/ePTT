@@ -25,7 +25,7 @@
 	<key>EPTTCloudContainer</key>
 	<string>iCloud.$(EPTT_BUNDLE_ID)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
-	<false/>
+	<true/>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_eptt._udp</string>

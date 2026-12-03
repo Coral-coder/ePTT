@@ -43,6 +43,9 @@ final class AppModel: ObservableObject {
         engine.onWatchAudio = { [weak self] pcm in
             Task { @MainActor in self?.watch.sendAudio(pcm) }
         }
+        engine.onWatchWipe = { [weak self] in
+            Task { @MainActor in self?.watch.sendWipe() }
+        }
         engine.onWatchSync = { [weak self] sync in
             Task { @MainActor in self?.watch.sendSync(sync) }
         }
@@ -220,6 +223,15 @@ final class AppModel: ObservableObject {
 
     // MARK: - Derived data
 
+    /// Whether everyone on `channel` has a post-quantum link with us (protocol 2, session past
+    /// its classical epoch 0), so anything said there is post-quantum end to end.
+    func isQuantumSafe(_ channel: Channel) -> Bool {
+        guard !channel.members.isEmpty else { return false }
+        return channel.members.allSatisfy { member in
+            (snapshot.channels.first { $0.kind == .direct && $0.members == [member] }?.session?.sendEpoch ?? 0) >= 1
+        }
+    }
+
     var selectedChannel: Channel? {
         snapshot.settings.selectedChannel.flatMap { id in snapshot.channels.first { $0.id == id } }
     }
@@ -238,6 +250,17 @@ final class AppModel: ObservableObject {
 
     func directChannel(for contact: Contact) -> Channel? {
         snapshot.channels.first { $0.kind == .direct && $0.members == [contact.id] }
+    }
+
+    /// "Sam reset your secure link 3 times, last on 12 Mar at 14:02." once a contact has started
+    /// our secure link over from their side; nil if they never have. Shown on their page, in the
+    /// words of the banner that said so at the time, so a reset nobody expected gets noticed.
+    func linkResetNote(for contact: Contact) -> String? {
+        guard let resets = snapshot.linkResets[contact.id], resets.count > 0 else { return nil }
+        let when = resets.last.formatted(.dateTime.day().month(.abbreviated).hour().minute())
+        return resets.count > 1
+            ? "\(contact.name) reset your secure link \(resets.count) times, last on \(when)."
+            : "\(contact.name) reset your secure link on \(when)."
     }
 
     // MARK: - Actions

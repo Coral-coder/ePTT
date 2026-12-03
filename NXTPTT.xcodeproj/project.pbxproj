@@ -16,6 +16,7 @@
 		1C2681F1170516875BE51FFB /* UDPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 26DDD1D519B9A057A89F92C3 /* UDPTransport.swift */; };
 		1CEA506A8124FB124D3874CA /* WatchTalkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B87B1D6A78B0BF42AB8164DA /* WatchTalkView.swift */; };
 		1D02B4A4052FAC307F18B41A /* Exo2-OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = 5D3D231AD3D8DD38D27C6E84 /* Exo2-OFL.txt */; };
+		1DCA719844F0EB4FC4856464 /* SupportLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0992F1312D66ACFD0700F0C /* SupportLinks.swift */; };
 		1DFFA2E5B927BECD035BA852 /* Hind-OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = 86C6075D9CF35FBF29F82B4D /* Hind-OFL.txt */; };
 		205CE1EDABF15B65869E866E /* Michroma-OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = 5CD09CF470401102969B643B /* Michroma-OFL.txt */; };
 		2188181AC237CC20CAAFE532 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 0D0D91D7B31C7569A01D813D /* Assets.xcassets */; };
@@ -24,6 +25,7 @@
 		2E95082B95769334A273504D /* Exo2-OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = 5D3D231AD3D8DD38D27C6E84 /* Exo2-OFL.txt */; };
 		311920887632C35D7CCDCC30 /* TalkOrb.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E2AE46EE092CDD2652AB8F4 /* TalkOrb.swift */; };
 		36C76FD8D8A9685D965A1CA6 /* Exo2-Bold.ttf in Resources */ = {isa = PBXBuildFile; fileRef = E7C7BE4D46DBAFAC1026CC07 /* Exo2-Bold.ttf */; };
+		381E83C6AF1B7D1D8F0441A9 /* PadVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A30E298AF14C280F9649732 /* PadVault.swift */; };
 		3888E77370B23A19E85CA583 /* TalkLayouts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DAD98032A4268C672E17E75 /* TalkLayouts.swift */; };
 		38D5CFB2945070E2AA58406B /* VoiceCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB79D2E432560F598AE275FF /* VoiceCodec.swift */; };
 		398F262FF219DA3530AA8093 /* NXTPTTWatch.app in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = 80A85358D711C3876170FC52 /* NXTPTTWatch.app */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -92,6 +94,8 @@
 		E9E7BE59DBD99423581C6B98 /* Michroma-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 491106D4D4A4C379330E7D8F /* Michroma-Regular.ttf */; };
 		EEBC7C8EDA04AB18260304FE /* UDPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 26DDD1D519B9A057A89F92C3 /* UDPTransport.swift */; };
 		F0B4EE11E20B998AF99A23FD /* PairView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36E3EB4EF56C3AF302C8490C /* PairView.swift */; };
+		F22084C3DF3F8FA72F63C191 /* PrivacyCover.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63578D76E0FB71719851FE49 /* PrivacyCover.swift */; };
+		F37E730BB9D39E65D800591A /* CameraAccessNotice.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCEE4BBD1257D96C710E82A9 /* CameraAccessNotice.swift */; };
 		F706519E51350819E0E1C93D /* TalkIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BD4C6CC622AA8FF584FA6C0 /* TalkIntents.swift */; };
 		FBFC6D538CA979D3A4452392 /* RelayInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DF053F9471D6B0FC2198E4E /* RelayInbox.swift */; };
 		FC5046A9F3E5F6F64CDF12CA /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9337F442BFF9EF1F84AAD59 /* NotificationService.swift */; };
@@ -148,6 +152,7 @@
 		0D0D91D7B31C7569A01D813D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		1204D39E340822B372551829 /* NXTPTT.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NXTPTT.entitlements; sourceTree = "<group>"; };
 		17CC1D25F2383E91FA90B7FB /* TalkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkView.swift; sourceTree = "<group>"; };
+		1A30E298AF14C280F9649732 /* PadVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PadVault.swift; sourceTree = "<group>"; };
 		1B66223E5D77EA18085B8F51 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		1C624C4BED3D02359B4639ED /* WatchBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchBridge.swift; sourceTree = "<group>"; };
 		1E9A6ACDFE77A95EF0CE726B /* SoundLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoundLibrary.swift; sourceTree = "<group>"; };
@@ -170,6 +175,7 @@
 		5DAD98032A4268C672E17E75 /* TalkLayouts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkLayouts.swift; sourceTree = "<group>"; };
 		5DF053F9471D6B0FC2198E4E /* RelayInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayInbox.swift; sourceTree = "<group>"; };
 		5F26C0993586F06E0277C2EE /* ChannelsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelsView.swift; sourceTree = "<group>"; };
+		63578D76E0FB71719851FE49 /* PrivacyCover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivacyCover.swift; sourceTree = "<group>"; };
 		6491F3384F5ADA236ECD6732 /* GridBackground.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GridBackground.swift; sourceTree = "<group>"; };
 		670CC2CACF289A683AB032A0 /* NXTPTTWatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NXTPTTWatchApp.swift; sourceTree = "<group>"; };
 		6E2AE46EE092CDD2652AB8F4 /* TalkOrb.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkOrb.swift; sourceTree = "<group>"; };
@@ -188,6 +194,7 @@
 		A7B9B9B9BCD490C371E11C42 /* CloudRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudRelay.swift; sourceTree = "<group>"; };
 		A9092E4E0C328FCD11AE8CDD /* Exo2-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Exo2-Medium.ttf"; sourceTree = "<group>"; };
 		AF97595C805441E8B8ACF148 /* NXTPTTNotify.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NXTPTTNotify.entitlements; sourceTree = "<group>"; };
+		B0992F1312D66ACFD0700F0C /* SupportLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SupportLinks.swift; sourceTree = "<group>"; };
 		B87B1D6A78B0BF42AB8164DA /* WatchTalkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTalkView.swift; sourceTree = "<group>"; };
 		B9337F442BFF9EF1F84AAD59 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		BB5C66B7F082C04F7C676223 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
@@ -202,6 +209,7 @@
 		EB79D2E432560F598AE275FF /* VoiceCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceCodec.swift; sourceTree = "<group>"; };
 		F0220AFF770A796A696493B8 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		F3A8DE5195AC098334AD17FE /* PushToTalkManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushToTalkManager.swift; sourceTree = "<group>"; };
+		FCEE4BBD1257D96C710E82A9 /* CameraAccessNotice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraAccessNotice.swift; sourceTree = "<group>"; };
 		FF14FF95427D6CC114A44733 /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -357,6 +365,7 @@
 		8F659ABD481D7AD53624FE91 /* Engine */ = {
 			isa = PBXGroup;
 			children = (
+				1A30E298AF14C280F9649732 /* PadVault.swift */,
 				8AC3817AC8CB636667D7340D /* PTTEngine.swift */,
 				F3A8DE5195AC098334AD17FE /* PushToTalkManager.swift */,
 			);
@@ -416,14 +425,17 @@
 			isa = PBXGroup;
 			children = (
 				CF0F72AD79C914F4229FE377 /* ActivityView.swift */,
+				FCEE4BBD1257D96C710E82A9 /* CameraAccessNotice.swift */,
 				5F26C0993586F06E0277C2EE /* ChannelsView.swift */,
 				71F9D559EAE5E7FAF3FC7438 /* Components.swift */,
 				48CA78A2036DC171165B7EF2 /* FacePairView.swift */,
 				FF14FF95427D6CC114A44733 /* OnboardingView.swift */,
 				BD7AD74250234448DCDCEEA1 /* OrbitPairView.swift */,
 				36E3EB4EF56C3AF302C8490C /* PairView.swift */,
+				63578D76E0FB71719851FE49 /* PrivacyCover.swift */,
 				F0220AFF770A796A696493B8 /* SettingsView.swift */,
 				90A31E58691124529D39C377 /* SoundsView.swift */,
+				B0992F1312D66ACFD0700F0C /* SupportLinks.swift */,
 				5DAD98032A4268C672E17E75 /* TalkLayouts.swift */,
 				17CC1D25F2383E91FA90B7FB /* TalkView.swift */,
 			);
@@ -504,7 +516,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1430;
+				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					36D4CA7944BEBB37D7AA6172 = {
 						DevelopmentTeam = "";
@@ -615,6 +627,7 @@
 				9AB8653681BAA1DF67E7D890 /* AppModel.swift in Sources */,
 				9BA76F5FAF134FD66141AEF3 /* AudioEngine.swift in Sources */,
 				A6094EC00DFEA8083F7F12CD /* AudioLevelMeter.swift in Sources */,
+				F37E730BB9D39E65D800591A /* CameraAccessNotice.swift in Sources */,
 				849FF42B4171F02C65972757 /* ChannelsView.swift in Sources */,
 				D598C3A49CAC8DA34FE4633B /* CloudRelay.swift in Sources */,
 				9433C6AA64945A26EA27F4FF /* Components.swift in Sources */,
@@ -627,13 +640,16 @@
 				DB0680E9C743F4A7656940A3 /* OnboardingView.swift in Sources */,
 				4C2714092CE55A4182662055 /* OrbitPairView.swift in Sources */,
 				140445E2C96F7A09C8021C87 /* PTTEngine.swift in Sources */,
+				381E83C6AF1B7D1D8F0441A9 /* PadVault.swift in Sources */,
 				F0B4EE11E20B998AF99A23FD /* PairView.swift in Sources */,
+				F22084C3DF3F8FA72F63C191 /* PrivacyCover.swift in Sources */,
 				C3C698E53D06432948E6857C /* PushToTalkManager.swift in Sources */,
 				9FFC6AD5A1FFCAB7C0C33CAF /* RelayInbox.swift in Sources */,
 				A2330D8AEF6EF45B4D6FBF79 /* SettingsView.swift in Sources */,
 				21BCC0DB5EE25D477D3D1664 /* SoundLibrary.swift in Sources */,
 				CC8FD19B5343AB6096B3D7A4 /* SoundsView.swift in Sources */,
 				8F6A494B7199A7DB7C423022 /* Store.swift in Sources */,
+				1DCA719844F0EB4FC4856464 /* SupportLinks.swift in Sources */,
 				F706519E51350819E0E1C93D /* TalkIntents.swift in Sources */,
 				3888E77370B23A19E85CA583 /* TalkLayouts.swift in Sources */,
 				8207A5A01E11117F4AF282EC /* TalkOrb.swift in Sources */,
@@ -751,7 +767,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.0.1;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
@@ -759,7 +775,7 @@
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.0;
-				WATCHOS_DEPLOYMENT_TARGET = 9.0;
+				WATCHOS_DEPLOYMENT_TARGET = 26.0;
 			};
 			name = Release;
 		};
@@ -899,7 +915,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.0.1;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
@@ -908,7 +924,7 @@
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
-				WATCHOS_DEPLOYMENT_TARGET = 9.0;
+				WATCHOS_DEPLOYMENT_TARGET = 26.0;
 			};
 			name = Debug;
 		};

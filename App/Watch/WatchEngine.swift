@@ -25,6 +25,8 @@ final class WatchEngine {
     var onStatus: ((Status) -> Void)?
     /// Decoded audio to play, as mono Int16 16 kHz chunks. Called on the main queue.
     var onPlayback: ((Data) -> Void)?
+    /// One of our one-time prekeys opened a message here. Called on the main queue.
+    var onUsedOneTimeKey: ((UInt32) -> Void)?
 
     static let maxOpusSeconds = 60.0
     static let maxPCMSeconds = 25.0   // keeps a raw-PCM burst under the relay's size limit
@@ -37,7 +39,13 @@ final class WatchEngine {
     private var processor: PacketProcessor?
     private var apns: APNsClient?
     private var recording: Recording?
+    /// Relay records played here (their deletion is on its way, or iCloud wouldn't let us).
     private var seenRecords: Set<String> = []
+    /// Relay records looked at and left in place for the iPhone, by name, with when. Kept across
+    /// launches, so they aren't opened or announced again every time the app starts.
+    private var leftRecords: [String: Double] = WatchEngine.storedLeftRecords()
+    /// Newer keys arrived from the iPhone: what the old ones couldn't open gets one more look.
+    private var retryLeft = false
     private var fetching = false
 
     private struct Recording {
@@ -73,7 +81,34 @@ final class WatchEngine {
             guard newSync != sync else { return }
             WatchSyncKeychain.save(newSync)
             install(newSync)
+            retryLeft = !leftRecords.isEmpty
         }
+    }
+
+    /// "Standalone watch" was turned off on the phone: forget the identity and every key.
+    func wipe() {
+        queue.async { [self] in
+            WatchSyncKeychain.delete()
+            sync = nil
+            identity = nil
+            processor = nil
+            apns = nil
+            recording = nil
+            seenRecords = []
+            setLeftRecords([:])
+            retryLeft = false
+            keepalive?.cancel()
+            keepalive = nil
+            let old = transport
+            transport = nil
+            links = [:]
+            old?.stop()
+        }
+    }
+
+    private func noteOpened(_ inbound: InboundPacket) {
+        guard let id = inbound.openedKeyID, id & 0x8000_0000 != 0 else { return }
+        DispatchQueue.main.async { [weak self] in self?.onUsedOneTimeKey?(id) }
     }
 
     private func install(_ newSync: WatchSync) {
@@ -81,8 +116,7 @@ final class WatchEngine {
                                              keyAgreementSeed: newSync.keyAgreementSeed) else { return }
         sync = newSync
         identity = local
-        let prekeys = newSync.prekeys
-        processor = PacketProcessor(local: local, agreement: local.keyAgreement(prekeys: { prekeys }))
+        processor = PacketProcessor(local: local, agreement: newSync.keyAgreement(local))
         if let key = newSync.pushKey, let credentials = try? APNsCredentials(teamID: key.teamID, keyID: key.keyID,
                                                                             p8PEM: key.pem) {
             apns = APNsClient(credentials: credentials, bundleID: Self.phoneBundleID,
@@ -104,16 +138,31 @@ final class WatchEngine {
     func beginBurst(on channelID: ChannelID) -> Bool {
         queue.sync {
             guard recording == nil, let identity, let sync,
-                  let channel = sync.channels.first(where: { $0.id == channelID }) else { return false }
+                  var channel = sync.channels.first(where: { $0.id == channelID }) else { return false }
             let encoder = CaptureEncoder()
+            // Only members whose link is post-quantum (the iPhone runs the rekeys). Never their
+            // one-time keys: the iPhone hands those out and would use them again.
             let targets = channel.members.compactMap { id in sync.contacts.first { $0.id == id } }
-                .map { SealTarget(identity: $0.identity, prekey: $0.reachability.prekey) }
+                .compactMap { contact -> SealTarget? in
+                    guard let session = sync.channels.first(where: { $0.kind == .direct && $0.members == [contact.id] })?.session,
+                          session.isQuantumSafe, let epoch = session.keys(forEpoch: session.sendEpoch),
+                          epoch.epoch >= 1 else { return nil }
+                    return SealTarget(identity: contact.identity, oneTimeKey: nil, prekey: contact.reachability.prekey,
+                                      epoch: epoch)
+                }
+            guard !targets.isEmpty else {
+                status(.failed("Securing the link. Open NXTPTT on your iPhone."))
+                return false
+            }
+            let secured = Set(targets.map(\.recipient))
+            channel.members = channel.members.filter { secured.contains($0.senderID) }
             do {
                 let burst = try OutgoingBurst(identity: identity, channelID: channel.id, timestamp: currentTimestamp(),
                                               targets: targets, codec: encoder.codecID,
                                               sampleRate: UInt32(encoder.sampleRate), frameMilliseconds: 20)
                 let start = try PacketBuilder(local: identity).seal(.burstStart, plaintext: burst.start.encoded,
-                                                                   keys: channel.keys, messageID: burst.burstID)
+                                                                   keys: channel.keys, messageID: burst.burstID,
+                                                                   group: channel.kind == .group)
                 var r = Recording(channel: channel, burst: burst, encoder: encoder, packets: [start])
                 r.live = Set(channel.members.map(\.senderID).filter { isLinked($0) })
                 recording = r
@@ -142,7 +191,7 @@ final class WatchEngine {
     private func seal(_ frames: [Data], into r: inout Recording) {
         guard let identity, let packet = try? PacketBuilder(local: identity).sealBurst(
             .voice, plaintext: VoiceBody.encode(frames), keys: r.channel.keys, burstID: r.burst.burstID,
-            burstKey: r.burst.burstKey, seq: r.nextFrame) else { return }
+            burstKey: r.burst.burstKey, seq: r.nextFrame, group: r.channel.kind == .group) else { return }
         r.nextFrame += UInt32(frames.count)
         r.packets.append(packet)
         sendLive(packet, to: r.live)
@@ -159,7 +208,7 @@ final class WatchEngine {
             let end = BurstEnd(timestamp: currentTimestamp(), frameCount: r.nextFrame)
             if let packet = try? PacketBuilder(local: identity).sealBurst(
                 .burstEnd, plaintext: end.encoded, keys: r.channel.keys, burstID: r.burst.burstID,
-                burstKey: r.burst.burstKey, seq: r.nextFrame) {
+                burstKey: r.burst.burstKey, seq: r.nextFrame, group: r.channel.kind == .group) {
                 r.packets.append(packet)
                 // Three copies 40 ms apart, like the phone.
                 for i in 0..<3 {
@@ -185,14 +234,15 @@ final class WatchEngine {
             status(.sent(recipients: confirmed.count))
             return
         }
-        guard let relay, let payload = Relay.encode(packets: r.packets) else {
+        let shielded = r.packets.compactMap { try? PacketShield.shield($0, keys: r.channel.keys) }
+        guard let relay, shielded.count == r.packets.count, let payload = Relay.encode(packets: shielded) else {
             status(confirmed.isEmpty ? .failed(relay == nil ? "iCloud unavailable" : "Too long")
                                      : .sent(recipients: confirmed.count))
             return
         }
-        let wakePacket = try? PacketBuilder(local: identity).seal(
+        let wakePacket = try? PacketShield.shield(PacketBuilder(local: identity).seal(
             .wake, plaintext: Wake(name: sync.displayName, timestamp: currentTimestamp(), candidates: []).encoded,
-            keys: r.channel.keys, messageID: r.burst.burstID)
+            keys: r.channel.keys, messageID: r.burst.burstID, group: r.channel.kind == .group), keys: r.channel.keys)
         let apns = self.apns
         let direct = confirmed.count
         Task { [weak self] in
@@ -275,9 +325,15 @@ final class WatchEngine {
 
     private func contact(_ sender: SenderID) -> Contact? { sync?.contacts.first { $0.senderID == sender } }
 
+    /// Shields each copy separately (a fresh nonce and padding every time, PROTOCOL.md §6.6).
     private func sendLive(_ packet: Data, to senders: Set<SenderID>) {
-        guard let transport else { return }
-        for sender in senders { if let link = links[sender] { transport.send(packet, to: link.endpoint) } }
+        guard let transport, let header = try? PacketHeader(packet: packet),
+              let keys = sync?.channels.first(where: { $0.id == header.channelID })?.keys(forEpoch: header.epoch) else { return }
+        for sender in senders {
+            if let link = links[sender], let wire = try? PacketShield.shield(packet, keys: keys) {
+                transport.send(wire, to: link.endpoint)
+            }
+        }
     }
 
     private func hello(for contact: Contact, reply: Bool = false, receipt: Bool = false, away: Bool = false) -> Data? {
@@ -290,9 +346,10 @@ final class WatchEngine {
         let prekey = try? sync.prekeys.current(signedBy: identity)
         // Our addresses only: no push tokens, so contacts keep the iPhone's.
         let reachability = Reachability(candidates: transport.localCandidates, prekey: prekey,
-                                        relayMailbox: sync.relayMailbox)
+                                        relayMailbox: sync.relayMailbox.map { Relay.pairMailbox(master: $0, peer: contact.id) })
         let body = Hello(name: sync.displayName, timestamp: currentTimestamp(), reachability: reachability, flags: flags)
-        return try? PacketBuilder(local: identity).seal(.hello, plaintext: body.encoded, keys: channel.keys)
+        return try? PacketShield.shield(PacketBuilder(local: identity).seal(.hello, plaintext: body.encoded,
+                                                                            keys: channel.keys), keys: channel.keys)
     }
 
     /// Everyone: linked contacts on their link, the rest at every address they last gave us.
@@ -325,21 +382,23 @@ final class WatchEngine {
         }
     }
 
-    private func handleLive(_ data: Data, from endpoint: NWEndpoint) {
-        guard var processor, let sync else { return }
+    private func handleLive(_ wire: Data, from endpoint: NWEndpoint) {
+        guard var processor, let sync, let data = sync.unshield(wire) else { return }
         let inbound: InboundPacket
         do {
             inbound = try processor.process(
                 data,
                 channelLookup: { id in sync.channels.first { $0.id == id } },
-                memberLookup: { id in sync.contacts.first { $0.senderID == id }?.identity })
+                memberLookup: { id in sync.contacts.first { $0.senderID == id }?.identity },
+                pairSecret: sync.pairSecrets)
         } catch {
             self.processor = processor
             return
         }
         self.processor = processor
+        noteOpened(inbound)
         let sender = inbound.header.senderID
-        guard let contact = contact(sender), let transport else { return }
+        guard !sync.isBlocked(sender), let contact = contact(sender), let transport else { return }
         let burst = inbound.header.messageID
         switch inbound.message {
         case .hello(let hello):
@@ -393,24 +452,58 @@ final class WatchEngine {
     // MARK: - Receiving
 
     /// Fetches relayed bursts addressed to this user and plays them, oldest first.
+    ///
+    /// Only a record that played here is deleted. The inbox also carries what only the iPhone
+    /// acts on (key exchanges, hellos, cards, talk group invites and requests, call alerts) and
+    /// messages these keys don't open: all of that stays in the relay, and the iPhone goes
+    /// through it the next time its app is opened.
     func fetchRelay() {
         queue.async { [self] in
             guard !fetching, let relay, let mailbox = sync?.relayMailbox else { return }
             fetching = true
-            let tags = Relay.inboxTags(mailbox: mailbox)
+            let tags = Relay.inboxTags(master: mailbox, peers: sync?.contacts.map(\.id) ?? [])
             Task { [weak self] in
-                let records = (try? await relay.fetch(tags: tags)) ?? []
+                let records = try? await relay.fetch(tags: tags)
                 self?.queue.async {
                     guard let self else { return }
                     self.fetching = false
+                    guard let records else { return }   // iCloud didn't answer: nothing learned
+                    // A record no longer in the relay needs no remembering, which also keeps
+                    // both lists no longer than the inbox itself.
+                    let waiting = Set(records.map(\.name))
+                    self.seenRecords.formIntersection(waiting)
+                    var left = self.leftRecords.filter { waiting.contains($0.key) }
+                    let retry = self.retryLeft
+                    self.retryLeft = false
                     for record in records where !self.seenRecords.contains(record.name) {
-                        self.seenRecords.insert(record.name)
-                        self.play(record.payload)
-                        Task { await relay.delete(recordName: record.name) }
+                        // Left before: not opened again on every poll, only when new keys came.
+                        if left[record.name] != nil, !retry { continue }
+                        if self.play(record.payload) {
+                            self.seenRecords.insert(record.name)
+                            left[record.name] = nil
+                            Task { await relay.delete(recordName: record.name) }
+                        } else if left[record.name] == nil {
+                            left[record.name] = Date().timeIntervalSince1970
+                        }
                     }
+                    self.setLeftRecords(left)
                 }
             }
         }
+    }
+
+    private static let leftKey = "leftRelayRecords"
+
+    /// Nothing older than a relay record can live: past that its name can't come back.
+    private static func storedLeftRecords(now: Date = Date()) -> [String: Double] {
+        let stored = (UserDefaults.standard.dictionary(forKey: leftKey) as? [String: Double]) ?? [:]
+        return stored.filter { now.timeIntervalSince1970 - $0.value < Relay.lifetime + 3600 }
+    }
+
+    private func setLeftRecords(_ records: [String: Double]) {
+        guard records != leftRecords else { return }
+        leftRecords = records
+        UserDefaults.standard.set(records, forKey: Self.leftKey)
     }
 
     /// A silent push said a relayed message is waiting. Without the iPhone around, show a
@@ -418,12 +511,16 @@ final class WatchEngine {
     func announceWaitingMessages(unlessPhoneAround phoneAround: Bool, done: @escaping () -> Void) {
         queue.async { [self] in
             guard !phoneAround, let relay, let mailbox = sync?.relayMailbox else { done(); return }
-            let tags = Relay.inboxTags(mailbox: mailbox)
+            let tags = Relay.inboxTags(master: mailbox, peers: sync?.contacts.map(\.id) ?? [])
             Task { [weak self] in
                 let records = (try? await relay.fetch(tags: tags)) ?? []
                 self?.queue.async {
                     guard let self else { done(); return }
-                    let fresh = records.filter { !self.seenRecords.contains($0.name) && !self.announced.contains($0.name) }
+                    // Not what was already looked at and left for the iPhone: that isn't new.
+                    let fresh = records.filter {
+                        !self.seenRecords.contains($0.name) && self.leftRecords[$0.name] == nil
+                            && !self.announced.contains($0.name)
+                    }
                     for record in fresh { self.announced.insert(record.name) }
                     guard !fresh.isEmpty else { done(); return }
                     let content = UNMutableNotificationContent()
@@ -439,8 +536,11 @@ final class WatchEngine {
 
     private var announced: Set<String> = []
 
-    private func play(_ payload: Data) {
-        guard var processor, let sync, let packets = try? Relay.decode(payload) else { return }
+    /// Opens a relay record and plays the voice message in it. True if it played here, now or
+    /// earlier from another record: only then is the record ours to delete. False for anything
+    /// else (nothing in it opens, or it holds no voice message): that one is the iPhone's.
+    private func play(_ payload: Data) -> Bool {
+        guard var processor, let sync, let packets = (try? Relay.decode(payload))?.compactMap(sync.unshield) else { return false }
         var start: BurstStart?
         var talker = "NXTPTT"
         var frames: [UInt32: Data] = [:]
@@ -450,7 +550,10 @@ final class WatchEngine {
             guard let inbound = try? processor.process(
                 packet, maxAge: Relay.lifetime,
                 channelLookup: { id in sync.channels.first { $0.id == id } },
-                memberLookup: { id in sync.contacts.first { $0.senderID == id }?.identity }) else { continue }
+                memberLookup: { id in sync.contacts.first { $0.senderID == id }?.identity },
+                pairSecret: sync.pairSecrets) else { continue }
+            noteOpened(inbound)
+            if sync.isBlocked(inbound.header.senderID) { continue }
             switch inbound.message {
             case .burstStart(let s):
                 start = s
@@ -466,10 +569,13 @@ final class WatchEngine {
         }
         if let sender, let burst { processor.forgetBurst(sender: sender, burst: burst) }
         self.processor = processor
-        guard let start, !frames.isEmpty,
+        guard let start, let sender, let burst, !frames.isEmpty,
               let decoder = VoiceCodecFactory.makeDecoder(codec: start.codec, sampleRate: start.sampleRate,
                                                           frameMilliseconds: start.frameMilliseconds),
-              let output = PlaybackConverter(from: decoder.pcmFormat) else { return }
+              let output = PlaybackConverter(from: decoder.pcmFormat) else { return false }
+        // A relay record can be re-posted under a new name: each message plays once. (Asked only
+        // now that it can play, so a message we couldn't play isn't counted as played.)
+        guard Self.firstPlay(sender: sender, burst: burst) else { return true }
         status(.playing(talker))
         var pcm = Data()
         for index in (frames.keys.min() ?? 0)...(frames.keys.max() ?? 0) {
@@ -480,6 +586,21 @@ final class WatchEngine {
         DispatchQueue.main.async { playback?(pcm) }
         let seconds = Double(frames.count * Int(start.frameMilliseconds)) / 1000
         queue.asyncAfter(deadline: .now() + seconds + 0.3) { [weak self] in self?.status(.idle) }
+        return true
+    }
+
+    /// Messages played from the relay in the last day, by sender and message ID (PROTOCOL.md
+    /// §6.4), kept across launches. False if this one already played.
+    private static let playedKey = "playedRelayMessages"
+
+    private static func firstPlay(sender: SenderID, burst: MessageID, now: Date = Date()) -> Bool {
+        let key = sender.bytes.hex + burst.bytes.hex
+        var played = (UserDefaults.standard.dictionary(forKey: playedKey) as? [String: Double]) ?? [:]
+        played = played.filter { now.timeIntervalSince1970 - $0.value < Relay.lifetime + 3600 }
+        guard played[key] == nil else { return false }
+        played[key] = now.timeIntervalSince1970
+        UserDefaults.standard.set(played, forKey: playedKey)
+        return true
     }
 
     private func status(_ status: Status) {
@@ -581,6 +702,15 @@ enum WatchSyncKeychain {
             return nil
         }
         return try? JSONDecoder().decode(WatchSync.self, from: data)
+    }
+
+    static func delete() {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(base as CFDictionary)
     }
 
     static func save(_ sync: WatchSync) {

@@ -10,6 +10,15 @@ public struct Contact: Identifiable, Equatable, Codable {
     public var platform: Platform?
     /// The newest signed card, forwarded verbatim in group invites.
     public var cardData: Data
+    /// Their one-time prekeys we haven't used yet (optional so older saved state decodes).
+    private var oneTimeKeys: [OneTimeKey]?
+    /// IDs of their one-time keys we already used, so a replayed batch can't hand them back.
+    private var usedOneTimeKeyIDs: [UInt32]?
+    /// When we confirmed this is really them (optical handshake, or safety number compared).
+    /// Nil: unverified, e.g. added from a link that could have been swapped in transit.
+    public var verifiedAt: Date?
+
+    public var isVerified: Bool { verifiedAt != nil }
 
     public var id: IdentityID { identity.id }
     public var senderID: SenderID { identity.senderID }
@@ -46,15 +55,54 @@ public struct Contact: Identifiable, Equatable, Codable {
         return true
     }
 
-    /// Applies a HELLO received on this contact's direct channel.
+    /// Applies a HELLO received on this contact's direct channel. Returns true only when
+    /// something durable changed (name or reachability): a keep-alive or receipt HELLO carries a
+    /// fresh timestamp but nothing new, and must not cost a save.
     @discardableResult
     public mutating func apply(hello: Hello) -> Bool {
         guard hello.timestamp > updatedAt else { return false }
+        let before = (name, reachability)
         if !hello.name.isEmpty { name = hello.name }
         reachability.merge(hello.reachability)
         updatedAt = hello.timestamp
-        return true
+        return before != (name, reachability)
     }
+
+    /// The same contact with the ordering timestamp zeroed: what the extension and the watch
+    /// need, compared without the per-HELLO churn.
+    public var forSync: Contact {
+        var c = self
+        c.updatedAt = 0
+        return c
+    }
+
+    /// Unused one-time keys of theirs.
+    public var availableOneTimeKeys: Int { oneTimeKeys?.count ?? 0 }
+
+    /// Stores one-time keys they sent us. Keeps the newest `OneTimeKeyStore.maxOutstanding`, the
+    /// issuer's own cap (it deletes its oldest beyond that); ignores duplicates.
+    public mutating func add(oneTimeKeys batch: [(id: UInt32, publicKey: Data)], now: Date = Date()) {
+        var keys = oneTimeKeys ?? []
+        let used = Set(usedOneTimeKeyIDs ?? [])
+        for key in batch where !used.contains(key.id) && !keys.contains(where: { $0.id == key.id }) {
+            keys.append(OneTimeKey(id: key.id, publicKey: key.publicKey, received: now))
+        }
+        oneTimeKeys = Array(keys.suffix(OneTimeKeyStore.maxOutstanding))
+    }
+
+    /// Takes (removes) the newest one-time key still fresh enough: the issuer drops its oldest
+    /// first, so the newest is the one surest to still exist. Each is used exactly once.
+    public mutating func takeOneTimeKey(now: Date = Date()) -> OneTimeKey? {
+        guard var keys = oneTimeKeys else { return nil }
+        keys.removeAll { now.timeIntervalSince($0.received) > OneTimeKeyStore.peerLifetime }
+        let key = keys.popLast()
+        oneTimeKeys = keys
+        if let key { usedOneTimeKeyIDs = Array(((usedOneTimeKeyIDs ?? []) + [key.id]).suffix(512)) }
+        return key
+    }
+
+    /// Their keys can't be trusted any more (new identity, or reset): drop them.
+    public mutating func dropOneTimeKeys() { oneTimeKeys = [] }
 
     /// Whether we can wake this contact through APNs.
     public var isWakeable: Bool {

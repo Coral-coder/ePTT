@@ -1,6 +1,6 @@
 import Foundation
 
-/// TLV tags from PROTOCOL.md §1.
+/// TLV tags from PROTOCOL.md §1, and Padlink's three (0x58 to 0x5A) from PADLINK.md §10.
 public enum Tag: UInt8, CaseIterable {
     case name = 0x01
     case timestamp = 0x02
@@ -28,6 +28,21 @@ public enum Tag: UInt8, CaseIterable {
     case memberCard = 0x24
     case sealedInvite = 0x25
     case inviteSecret = 0x26
+    case removedMember = 0x27
+    case kemPublicKey = 0x50
+    case kemCiphertext = 0x51
+    case offerID = 0x52
+    case baseEpoch = 0x53
+    case oneTimeKey = 0x54
+    case sealedText = 0x55
+    case fragment = 0x56
+    case heldOneTimeKeys = 0x57
+    /// Padlink: which link cell of the sender's half a PQ_OFFER / PQ_ACCEPT uses (3 bytes).
+    case padRef = 0x58
+    /// Padlink: the one-time Poly1305 tag of a PQ_OFFER / PQ_ACCEPT (16 bytes).
+    case padTag = 0x59
+    /// Padlink: a CALL_ALERT's pad-sealed text, inside the protocol-2 text envelope (83 + 16 bytes).
+    case padSealed = 0x5A
     case cardVersion = 0x40
     case signPublicKey = 0x41
     case kxPublicKey = 0x42
@@ -121,7 +136,7 @@ struct TLVBuilder {
 
 extension String {
     /// The longest prefix whose UTF-8 encoding fits in `maxBytes`, never splitting a character.
-    func utf8Prefix(maxBytes: Int) -> String {
+    public func utf8Prefix(maxBytes: Int) -> String {
         guard utf8.count > maxBytes else { return self }
         var result = ""
         for character in self {

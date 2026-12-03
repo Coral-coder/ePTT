@@ -17,18 +17,28 @@ final class NotificationService: UNNotificationServiceExtension {
         self.contentHandler = contentHandler
         let content = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
         self.content = content
+        // What we write for the app (sounds, held messages, the replay copy) stays out of backups.
+        RelayInbox.keepOutOfBackups()
 
         // A call alert pushed straight from the other phone: decrypt it and use the four beeps.
         if let packet = APNsRequest.packet(fromPayload: request.content.userInfo) {
-            // Someone scanned our talk group code: the app lets them in when it next runs.
-            if (try? PacketHeader(packet: packet))?.type == .groupJoin {
+            let sync = RelayInbox.loadSnapshot()
+            // Someone scanned our talk group code: shielded with the code's key, which only the
+            // app holds, so nothing here opens it. The app sorts it out when it next runs.
+            if sync.map({ $0.unshield(packet) == nil }) ?? true {
                 RelayInbox.keepPushed(packet)
-                content.title = "Talk group request"
-                content.body = "Someone scanned your talk group code. Open NXTPTT to let them in."
+                if sync?.joinCodesLive ?? true {
+                    content.title = "Talk group request"
+                    content.body = "Someone scanned your talk group code. Open NXTPTT to let them in."
+                } else {
+                    // No code of ours is live, so it can't be a join request: an unverified push
+                    // (anyone holding a push key and our token can send one). Fixed words only.
+                    showGeneric(content)
+                }
                 deliver()
                 return
             }
-            guard let sync = RelayInbox.loadSnapshot(), let alert = RelayInbox.callAlert(packets: [packet], with: sync) else {
+            guard let sync, let alert = RelayInbox.callAlert(packets: [packet], with: sync) else {
                 // Not a call alert from a contact (anyone holding a push key can send pushes):
                 // never show text we didn't write.
                 showGeneric(content)
@@ -37,7 +47,15 @@ final class NotificationService: UNNotificationServiceExtension {
             }
             let quiet = RelayInbox.loadQuiet().holds(alert.sender)
             content.title = quiet ? "Call alert · Do Not Disturb" : "Call alert"
-            content.body = "\(alert.name) is trying to reach you" + (alert.text.map { ": \($0)" } ?? "")
+            if let pad = alert.pad {
+                // Its text is sealed with the pair's one-time pad (docs/PADLINK.md §8). The pad is
+                // out of this extension's reach, on purpose: the envelope is kept for the app,
+                // which opens it when it is on screen. Fixed words here, never the text.
+                RelayInbox.keepPadEnvelope(pad)
+                content.body = RelayInbox.padNotice(from: alert.name)
+            } else {
+                content.body = "\(alert.name) is trying to reach you" + (alert.text.map { ": \($0)" } ?? "")
+            }
             content.threadIdentifier = "call-alert"
             if quiet {
                 content.sound = nil
@@ -76,7 +94,7 @@ final class NotificationService: UNNotificationServiceExtension {
             defer { self?.deliver() }
             guard let payload = try? await relay.fetch(recordName: record) else { return }
             // The same message already played from another record: a replay.
-            let packets = (try? Relay.decode(payload)) ?? []
+            let packets = ((try? Relay.decode(payload)) ?? []).compactMap { sync.unshield($0) }
             if RelayInbox.isReplayedCopy(packets, record: record) {
                 self?.showGeneric(content)
                 return
@@ -86,7 +104,14 @@ final class NotificationService: UNNotificationServiceExtension {
                 RelayInbox.markRelayed(packets, record: record)
                 let quiet = RelayInbox.loadQuiet().holds(alert.sender)
                 content.title = quiet ? "Call alert · Do Not Disturb" : "Call alert"
-                content.body = "\(alert.name) is trying to reach you" + (alert.text.map { ": \($0)" } ?? "")
+                if let pad = alert.pad {
+                    // Sealed with the one-time pad: kept for the app, announced in fixed words
+                    // (see above). The record is handled as for any call alert.
+                    RelayInbox.keepPadEnvelope(pad)
+                    content.body = RelayInbox.padNotice(from: alert.name)
+                } else {
+                    content.body = "\(alert.name) is trying to reach you" + (alert.text.map { ": \($0)" } ?? "")
+                }
                 if quiet {
                     content.sound = nil
                 } else if let sound = RelayInbox.writeCallAlertSound() {
@@ -97,9 +122,13 @@ final class NotificationService: UNNotificationServiceExtension {
                 return
             }
             // Group QR codes: someone asking to join, or the group key arriving for us.
-            if RelayInbox.containsJoinRequest(payload) {
-                content.title = "NXTPTT"
-                content.body = "Someone scanned your talk group code. Open NXTPTT to let them in."
+            if RelayInbox.containsJoinRequest(payload, with: sync) {
+                if sync.joinCodesLive ?? true {
+                    content.title = "NXTPTT"
+                    content.body = "Someone scanned your talk group code. Open NXTPTT to let them in."
+                } else {
+                    self?.showGeneric(content)   // nothing of ours opens it and no code is live
+                }
                 return
             }
             if let invite = RelayInbox.groupInvite(in: payload, with: sync) {
@@ -114,12 +143,17 @@ final class NotificationService: UNNotificationServiceExtension {
                 content.sound = nil
                 return
             }
-            guard let message = RelayInbox.open(payload, with: sync) else { return }
+            // Nothing to play (key exchange or link upkeep, or a message we can't open): say
+            // nothing about a voice message, and make no sound.
+            guard let message = RelayInbox.open(payload, with: sync) else {
+                self?.showGeneric(content)
+                return
+            }
             RelayInbox.markRelayed(packets, record: record)
             // Do Not Disturb: keep it on this phone, silently, and take it out of the relay now.
             if RelayInbox.loadQuiet().holds(message.sender) {
                 RelayInbox.hold(.init(id: record, date: Date(), talker: message.talker, channel: message.channel,
-                                      seconds: message.seconds, source: .relay), audio: payload)
+                                      seconds: message.seconds, source: .relay, sender: message.sender), audio: payload)
                 RelayInbox.markHeard(.init(record: record, talker: message.talker, channel: message.channel,
                                            seconds: message.seconds, sound: "", date: Date()))
                 await relay.delete(recordName: record)
@@ -146,6 +180,8 @@ final class NotificationService: UNNotificationServiceExtension {
             content.userInfo["eptt.record"] = record
             RelayInbox.markHeard(.init(record: record, talker: message.talker, channel: message.channel,
                                        seconds: message.seconds, sound: sound, date: Date()))
+            // Delivered: the record's job is done (the app keeps a local copy for replay).
+            await relay.delete(recordName: record)
         }
     }
 

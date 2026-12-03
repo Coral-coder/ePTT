@@ -69,7 +69,10 @@ struct PairView: View {
                 Label("Optical handshake", systemImage: "iphone.radiowaves.left.and.right")
             }
             if let uri {
-                ShareLink(item: uri) { Label("Share my link", systemImage: "square.and.arrow.up") }
+                ShareLink(item: uri, subject: Text("Add me on NXTPTT"),
+                          message: Text("Add me on NXTPTT, the encrypted walkie-talkie. Install it, then open this link on your phone.")) {
+                    Label("Share my link", systemImage: "square.and.arrow.up")
+                }
             }
             Button {
                 creatingGroup = true
@@ -172,7 +175,16 @@ struct ContactRow: View {
         HStack(spacing: 12) {
             InitialsRing(name: contact.name, size: 40, lit: online)
             VStack(alignment: .leading, spacing: 2) {
-                Text(contact.name).font(NX.label(16, .bold)).foregroundStyle(NX.text)
+                HStack(spacing: 6) {
+                    Text(contact.name).font(NX.label(16, .bold)).foregroundStyle(NX.text)
+                    if !contact.isVerified {
+                        Text("UNVERIFIED")
+                            .font(NX.label(10, .bold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .overlay(Capsule().stroke(.orange.opacity(0.7), lineWidth: 1))
+                    }
+                }
                 Text((model.snapshot.peerQuiet[contact.id] != nil ? "Do Not Disturb · " : "")
                      + (model.snapshot.peerRoutes[contact.id].map { "Connected · \($0.shortLabel)" } ?? (contact.isWakeable ? "Not connected · wakes by push" : "Not connected")))
                     .font(NX.body(13))
@@ -190,7 +202,11 @@ struct ContactRow: View {
 struct ContactDetailView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     let contact: Contact
+    @State private var showDiagnostics = false
+    @State private var confirmingBlock = false
+    @State private var confirmingReport = false
 
     var body: some View {
         Form {
@@ -201,8 +217,38 @@ struct ContactDetailView: View {
                 Text("Compare this with \(contact.name)'s screen. If the numbers match, nobody is in the middle.")
                     .font(NX.body(13))
                     .foregroundStyle(NX.textDim)
+                if contact.isVerified {
+                    Label("Verified", systemImage: "checkmark.seal.fill").foregroundStyle(NX.cyan)
+                    Button("Mark as not verified", role: .destructive) { model.engine.setVerified(contact.id, false) }
+                } else {
+                    Text("Not verified. Added from a link or code that could have been swapped on the way. Compare the numbers in person or on a call before trusting it.")
+                        .font(NX.body(13))
+                        .foregroundStyle(.orange)
+                    Button { model.engine.setVerified(contact.id, true) } label: {
+                        Label("The numbers match", systemImage: "checkmark.seal")
+                    }
+                }
             } header: {
                 SectionCaption(text: "Safety number")
+            }
+            .nxRows()
+            Section {
+                let session = model.directChannel(for: contact)?.session
+                LabeledContent("Link", value: (session?.sendEpoch ?? 0) >= 1 ? "Post-quantum" : "Securing the link…")
+                if let session, session.isQuantumSafe {
+                    LabeledContent("Key exchange", value: "ML-KEM-1024 + X25519")
+                    LabeledContent("Session key", value: "#\(session.epoch) · \(session.epochStarted.formatted(.relative(presentation: .named)))")
+                }
+                LabeledContent("Cipher", value: "AES-256-GCM · HKDF-SHA-384")
+                LabeledContent("Their one-time keys held", value: "\(contact.availableOneTimeKeys)")
+                if let reset = model.linkResetNote(for: contact) {
+                    Text(reset).font(NX.body(13)).foregroundStyle(NX.textDim)
+                }
+            } header: {
+                SectionCaption(text: "Encryption")
+            } footer: {
+                Text("Nothing you say or type goes to \(contact.name) until the post-quantum link is up; it sets itself up the next time you're both online. From then on session keys renew daily and every message gets its own key, deleted after use.")
+                    .font(NX.body(13))
             }
             .nxRows()
             Section {
@@ -232,14 +278,68 @@ struct ContactDetailView: View {
                     .font(NX.body(13))
             }
             .nxRows()
+            if showDiagnostics {
+                Section {
+                    let session = model.directChannel(for: contact)?.session
+                    LabeledContent("Session epoch", value: session.map { "\($0.epoch) · sending \($0.sendEpoch)" } ?? "none")
+                    LabeledContent("Key exchange", value: session?.hasPendingOffer == true ? "waiting for their answer" : "idle")
+                    LabeledContent("Their prekey", value: contact.reachability.prekey.map { "#\($0.id)" } ?? "none")
+                    LabeledContent("Online now", value: model.snapshot.onlinePeers.contains(contact.id) ? "yes" : "no")
+                    let log = model.snapshot.linkLog[contact.id] ?? []
+                    if log.isEmpty {
+                        Text("Nothing logged since the app started.").font(NX.body(13)).foregroundStyle(NX.textDim)
+                    } else {
+                        ForEach(Array(log.suffix(15).enumerated().reversed()), id: \.offset) { _, line in
+                            Text(line).font(.caption2.monospaced()).foregroundStyle(NX.textDim)
+                        }
+                        Button {
+                            UIPasteboard.general.string = (["\(contact.name): epoch \(session?.epoch ?? 0), sending \(session?.sendEpoch ?? 0)"] + log)
+                                .joined(separator: "\n")
+                        } label: { Label("Copy link details", systemImage: "doc.on.doc") }
+                    }
+                    Button(role: .destructive) { model.engine.resetLink(with: contact.id) } label: {
+                        Label("Reset secure link", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                } header: {
+                    SectionCaption(text: "Link details")
+                }
+                .nxRows()
+                Section {
+                    LabeledContent("Background wake", value: contact.isWakeable ? "Yes" : "No")
+                    ForEach(contact.reachability.candidates, id: \.self) { candidate in
+                        Text(candidate.description).font(.caption.monospaced()).foregroundStyle(NX.textDim)
+                    }
+                } header: {
+                    SectionCaption(text: "Reachability")
+                }
+                .nxRows()
+            } else {
+                Section {
+                    Button {
+                        showDiagnostics = true
+                    } label: {
+                        Label("Show link diagnostics", systemImage: "waveform.path.ecg")
+                    }
+                } footer: {
+                    Text("Key exchange state, addresses and a log of the link, for when something isn't connecting.")
+                }
+                .nxRows()
+            }
             Section {
-                LabeledContent("Background wake", value: contact.isWakeable ? "Yes" : "No")
-                LabeledContent("Forward secrecy", value: contact.reachability.prekey != nil ? "Session keys active" : "After first exchange")
-                ForEach(contact.reachability.candidates, id: \.self) { candidate in
-                    Text(candidate.description).font(.caption.monospaced()).foregroundStyle(NX.textDim)
+                Button(role: .destructive) {
+                    confirmingBlock = true
+                } label: {
+                    Label("Block \(contact.name)", systemImage: "hand.raised")
+                }
+                Button(role: .destructive) {
+                    confirmingReport = true
+                } label: {
+                    Label("Report \(contact.name)", systemImage: "exclamationmark.bubble")
                 }
             } header: {
-                SectionCaption(text: "Reachability")
+                SectionCaption(text: "Safety")
+            } footer: {
+                Text("Blocking drops everything \(contact.name) sends, by every path, and takes them out of the talk groups you share. They aren't told. Undo it in Settings › Blocked people. Reporting blocks them too and opens an email to the developer; NXTPTT keeps no copy of what anyone said, so blocking is what stops them.")
             }
             .nxRows()
             Section {
@@ -247,6 +347,8 @@ struct ContactDetailView: View {
                     model.engine.removeContact(contact.id)
                     dismiss()
                 }
+            } footer: {
+                Text("Takes \(contact.name) out of your contacts and the talk groups you share. They can add you again with your link.")
             }
             .nxRows()
         }
@@ -254,6 +356,31 @@ struct ContactDetailView: View {
         .clearsTabBar()
         .navigationTitle(contact.name)
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Block \(contact.name)?", isPresented: $confirmingBlock, titleVisibility: .visible) {
+            Button("Block", role: .destructive) { block() }
+        } message: {
+            Text("Nothing they send will reach this phone, and they leave the talk groups you share. They aren't told. You can unblock them in Settings.")
+        }
+        .confirmationDialog("Report \(contact.name)?", isPresented: $confirmingReport, titleVisibility: .visible) {
+            Button("Block and email a report", role: .destructive) { report() }
+            Button("Block only", role: .destructive) { block() }
+        } message: {
+            Text("Reporting blocks \(contact.name) and opens an email to \(SupportLinks.email) with their safety number. Describe what happened in your own words: the app keeps no record of it.")
+        }
+    }
+
+    private func block() {
+        model.engine.block(contact.id)
+        dismiss()
+    }
+
+    /// Block, and an email to the developer with what the app can say about them (their name
+    /// and safety number); the rest is for the user to write.
+    private func report() {
+        if let url = SupportLinks.reportURL(name: contact.name, safetyNumber: model.engine.safetyNumber(with: contact.id)) {
+            openURL(url)
+        }
+        block()
     }
 }
 
@@ -261,25 +388,31 @@ struct AddContactView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var pasted = ""
+    @State private var cameraDenied = CameraAccessNotice.isDenied
 
     var body: some View {
         NavigationStack {
             ZStack {
                 GridBackground(horizon: 0.9, energy: 0.7, moving: false)
                 VStack(spacing: 16) {
-                    QRScannerView { code in
-                        if LinkScheme.normalize(code).hasPrefix(ContactCard.uriPrefix) {
-                            // Contacts pair by optical handshake now (or by link); contact QR codes are off.
-                            model.banner = "Add contacts with an optical handshake, or open the link they send you"
-                        } else {
-                            model.open(link: code)
+                    if cameraDenied {
+                        CameraAccessNotice(what: "talk-group codes")
+                            .frame(maxHeight: 360)
+                    } else {
+                        QRScannerView { code in
+                            if LinkScheme.normalize(code).hasPrefix(ContactCard.uriPrefix) {
+                                // Contacts pair by optical handshake now (or by link); contact QR codes are off.
+                                model.banner = "Add contacts with an optical handshake, or open the link they send you"
+                            } else {
+                                model.open(link: code)
+                            }
+                            dismiss()
                         }
-                        dismiss()
+                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(NX.cyan, lineWidth: 2))
+                        .neonGlow(NX.cyan, radius: 10)
+                        .frame(maxHeight: 360)
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(NX.cyan, lineWidth: 2))
-                    .neonGlow(NX.cyan, radius: 10)
-                    .frame(maxHeight: 360)
 
                     Text("Scan a talk group's code, or paste an nxtptt:// link")
                         .font(NX.body(14))
@@ -304,6 +437,9 @@ struct AddContactView: View {
             .navigationTitle("Join a group")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            cameraDenied = CameraAccessNotice.isDenied
         }
         .preferredColorScheme(.dark)
     }

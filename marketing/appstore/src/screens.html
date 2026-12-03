@@ -174,8 +174,34 @@ function drawGrid(canvas, w, h, horizon, energy) {
   c.fillStyle = hg; c.fillRect(0, hy - 1, w, 2);
 }
 
+// ---------- the quantum lock (TalkOrb.QuantumLock: a padlock with two electron orbits) ----------
+function quantumLock(size, color, charging) {
+  const a = size * .68, b = size * .25, line = Math.max(1, size * .055), energy = charging ? 1 : 0;
+  const box = size * 1.9, c = box / 2, glyph = size * .62;
+  let orbits = '';
+  [-45, 45].forEach((tilt, i) => {
+    const phase = (.08 + i * .25) * 2 * Math.PI, trail = 1 + 6 * energy;
+    let dots = '';
+    for (let k = 0; k < trail; k++) {
+      const t = phase - k * .16, rad = tilt * Math.PI / 180;
+      const x = a * Math.cos(t), y = b * Math.sin(t);
+      const px = c + x * Math.cos(rad) - y * Math.sin(rad), py = c + x * Math.sin(rad) + y * Math.cos(rad);
+      const r = size * .085 * (1 - k / (trail + 1));
+      dots += `<circle cx="${px}" cy="${py}" r="${r}" fill="${k === 0 ? color : '#00E5FF'}" opacity="${1 - k / (trail + 1)}"/>`;
+    }
+    orbits += `<ellipse cx="${c}" cy="${c}" rx="${a}" ry="${b}" transform="rotate(${tilt} ${c} ${c})" fill="none" stroke="${color}"
+      stroke-opacity="${.55 + .45 * energy}" stroke-width="${line * (1 + .4 * energy)}"/>${dots}`;
+  });
+  // SF Symbols lock / lock.fill, bold: shackle over a rounded body.
+  const lock = `<g transform="translate(${c - glyph / 2} ${c - glyph / 2}) scale(${glyph / 24})" stroke="${color}" stroke-width="2.6" stroke-linecap="round" fill="${charging ? color : 'none'}">
+      <path d="M7.5 10.5V7.8a4.5 4.5 0 0 1 9 0v2.7" fill="none"/><rect x="4" y="10.5" width="16" height="11.5" rx="3"/></g>`;
+  return `<div style="position:relative;width:${size * 1.45}px;height:${size * 1.15}px;overflow:visible">
+    <svg width="${box}" height="${box}" style="position:absolute;left:${(size * 1.45 - box) / 2}px;top:${(size * 1.15 - box) / 2}px;overflow:visible;
+      ${charging ? 'filter:drop-shadow(0 0 ' + size * .12 + 'px rgba(0,229,255,.9))' : ''}">${orbits}${lock}</svg></div>`;
+}
+
 // ---------- the talk orb ----------
-function orb(d, mode) {
+function orb(d, mode, quantum) {
   const hot = mode === 'tx', orbS = d * .667, glow = { idle: .45, rx: .7, tx: .9 }[mode];
   const ringColor = hot ? '#E6FFFF' : '#00E5FF', k = d / 300;
   const dash = [120, 18, 24, 18, 60, 18].map(v => v * k).join(' ');
@@ -184,7 +210,8 @@ function orb(d, mode) {
   const marks = [0, 1, 2, 3].map(i => `<rect x="${d / 2 - 1}" y="${d * .06 - d * .03}" width="2" height="${d * .06}" rx="1" fill="${ringColor}" transform="rotate(${i * 90 - rot * .65} ${d / 2} ${d / 2})"/>`).join('');
   const body = hot ? '#fff, #E6FFFF 18%, #7FF7FF 40%, #00D4F5 60%, #0077A8 82%, #012A44'
                    : '#DFFEFF, #6EE8FF 22%, #10B3E6 45%, #075C8A 72%, #02223A';
-  const icon = mode === 'rx' ? I.speaker(orbS * .2, hot ? '#012A44' : '#022238') : I.mic(orbS * .2, hot ? '#012A44' : '#022238', hot);
+  const ink = hot ? '#00182B' : '#011526';
+  const icon = mode === 'rx' ? I.speaker(orbS * .2, ink) : quantum ? quantumLock(orbS * .2, ink, hot) : I.mic(orbS * .2, ink, hot);
   const caption = { idle: 'HOLD TO TALK', rx: 'RECEIVING', tx: 'RELEASE' }[mode];
   return `<div style="position:relative;width:${d}px;height:${d}px">
     <div style="position:absolute;inset:0;border-radius:50%;filter:blur(${d * .04}px);
@@ -304,7 +331,7 @@ function talkScreen(w, h, variant) {
   return { energy, horizon: .64, html: `<div class="content pad" style="gap:16px;padding-top:8px;padding-bottom:${104 + 12}px">
       ${header()}${cap}${status}
       <div style="flex:1"></div>
-      <div style="display:flex;justify-content:center">${orb(orbD, orbMode)}</div>
+      <div style="display:flex;justify-content:center">${orb(orbD, orbMode, true)}</div>
       <div style="flex:1"></div>
       ${footer}${replayRow(variant === 'tx', variant === 'idle')}
     </div>${tabbar('talk')}` };
@@ -352,48 +379,64 @@ function inviteScreen() {
   </div>` };
 }
 
-function facePairScreen(w, h) {
-  // The light ring as FacePairView draws it: black, glowing blobs, pearl clock.
-  const pal = [[0, .86, 1], [.55, .27, 1], [1, .16, .35], [.51, 1, .16]];
-  const frame = [2, 0, 3, 1, 1, 2, 0, 3, 2, 1, 0, 3];
-  const cx = w / 2, cy = Math.max(w * .5, h * .27), R = w * .37, lobe = w * .066;
-  const blob = (x, y, r, seed) => { let p = ''; const n = 32, pts = [];
-    for (let i = 0; i < n; i++) { const a = i / n * 2 * Math.PI, wob = 1 + .07 * Math.sin(3 * a + seed) + .04 * Math.sin(5 * a + seed * 2);
-      pts.push([x + Math.cos(a) * r * wob, y + Math.sin(a) * r * wob]); }
-    const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; let m = mid(pts[n - 1], pts[0]); p = `M${m}`;
-    for (let i = 0; i < n; i++) { const q = mid(pts[i], pts[(i + 1) % n]); p += `Q${pts[i]} ${q}`; } return p + 'Z'; };
-  let halos = '', bodies = '';
-  for (let s = 0; s < 14; s++) {
-    if (s === 1) continue;
-    const rgb = s === 0 ? [1, 1, 1] : pal[frame[s - 2]];
-    const a = -Math.PI / 2 + s * 2 * Math.PI / 14, x = cx + Math.cos(a) * R, y = cy + Math.sin(a) * R;
-    const col = k => `rgb(${rgb.map(v => Math.round(v * k * 255)).join(',')})`;
-    const tint = `rgb(${rgb.map(v => Math.round((v + (1 - v) * .35) * 255)).join(',')})`;
-    halos += `<path d="${blob(x, y, lobe * 1.25, s + 50)}" fill="${col(.5)}"/>`;
-    bodies += `<path d="${blob(x, y, lobe * (1 + .04 * Math.sin(s)), s)}" fill="${col(1)}"/><path d="${blob(x - lobe * .28, y - lobe * .3, lobe * .32, s + 7)}" fill="${tint}"/>`;
+function orbitPairScreen(w, h) {
+  // FacePairView with Orbit codes (OrbitPairView.swift): black screen, the round code inside a
+  // glowing ring, the steps panel below. Shown just after pairing: both phones have the safety code.
+  const topBar = 44, panelH = w > 600 ? 262 : 252, gap = 12;
+  const diameter = Math.min(w - 12, h - 62 - topBar - panelH - gap - 10);
+  const codeSize = diameter * .78, ring = diameter * .98, u = codeSize / 2 / 1.20, cx = diameter / 2, cy = diameter / 2;
+  // OrbitCode layout, in code units: dark marks on a white disc.
+  const disc = .18, whiteRing = .24, blackRing = .30, quiet = .36, thick = .075, frameIn = 1.01, frameOut = 1.06, dashOut = 1.12;
+  const ringCells = [33, 39, 45, 52, 58, 64, 71, 77];
+  const sync = '100101100000110101010001000111111'.split('').map(ch => ch === '1');
+  let seed = 0xACE1; const rnd = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) / 4294967296; };
+  const pt = (r, deg) => [cx + r * u * Math.cos(deg * Math.PI / 180), cy - r * u * Math.sin(deg * Math.PI / 180)];
+  const arc = (r, from, to, width) => { const [x1, y1] = pt(r, from), [x2, y2] = pt(r, to);
+    return `<path d="M${x1} ${y1}A${r * u} ${r * u} 0 0 0 ${x2} ${y2}" fill="none" stroke="#000" stroke-width="${width * u}"/>`; };
+  let marks = '';
+  for (let k = 0; k < 8; k++) {
+    const n = ringCells[k], r = quiet + thick * (k + .5), step = 360 / n;
+    for (let j = 0; j < n; j++) {
+      const dark = j === 0 ? true : k === 0 ? sync[j] : rnd() < .5;
+      if (dark) marks += arc(r, 90 + step * (j - .5) + .4, 90 + step * (j + .5) - .4, thick + .004);
+    }
   }
-  const cr = w * .12;
-  const deep = [0, 1, 2, 3, 4, 5, 6].map(i => { const p = i * .9, a = p + 1.1, r = R * (1 + .45 * Math.sin(p));
-    return `<ellipse cx="${cx + Math.cos(a) * r}" cy="${cy + Math.sin(a * 1.3) * r * 1.2 + w * .2}" rx="${w * .17}" ry="${w * .12}" fill="rgb(5,${Math.round((.1 + .04 * Math.sin(p)) * 255)},56)"/>`; }).join('');
+  for (let i = 0; i < 24; i++) marks += arc((frameOut + dashOut) / 2, i * 15, i * 15 + 7.5, dashOut - frameOut);
+  const bar = `<rect x="${cx - .035 * u}" y="${cy - frameOut * u}" width="${.07 * u}" height="${(frameOut - quiet) * u}" fill="#000"/>`;
+  const code = `<svg width="${diameter}" height="${diameter}" style="position:absolute;inset:0;transform:rotate(24deg)">
+      <circle cx="${cx}" cy="${cy}" r="${1.20 * u}" fill="#fff"/>
+      <circle cx="${cx}" cy="${cy}" r="${disc * u}" fill="#000"/>
+      <circle cx="${cx}" cy="${cy}" r="${(whiteRing + blackRing) / 2 * u}" fill="none" stroke="#000" stroke-width="${(blackRing - whiteRing) * u}"/>
+      <circle cx="${cx}" cy="${cy}" r="${(frameIn + frameOut) / 2 * u}" fill="none" stroke="#000" stroke-width="${(frameOut - frameIn) * u}"/>
+      ${marks}${bar}</svg>`;
+  const progress = 1, satAngle = 212;
+  const ringSvg = `<svg width="${diameter}" height="${diameter}" style="position:absolute;inset:0;overflow:visible">
+      <circle cx="${cx}" cy="${cy}" r="${ring / 2 - 1}" fill="none" stroke="rgba(0,229,255,.9)" stroke-width="2" style="filter:drop-shadow(0 0 10px rgba(0,229,255,.8))"/>
+      <circle cx="${cx}" cy="${cy}" r="${ring / 2}" fill="none" stroke="#6FF6FF" stroke-width="4" stroke-linecap="round"
+        stroke-dasharray="${Math.PI * ring * progress} ${Math.PI * ring}" transform="rotate(-90 ${cx} ${cy})" style="filter:drop-shadow(0 0 8px #00E5FF)"/>
+      <circle cx="${cx}" cy="${cy - ring / 2}" r="4.5" fill="#E6FFFF" transform="rotate(${satAngle} ${cx} ${cy})" style="filter:drop-shadow(0 0 6px #00E5FF)"/></svg>`;
   const step = (t, done, active) => `<div style="display:flex;align-items:center;gap:10px">
     <span style="width:18px;height:18px;border-radius:50%;border:1.5px solid rgba(255,255,255,${done || active ? .85 : .3});display:grid;place-items:center">
-      ${done ? `<span style="color:#fff">${I.check(10)}</span>` : active ? '<span style="width:7px;height:7px;border-radius:50%;background:#fff"></span>' : ''}</span>
+      ${done ? `<span style="color:#fff;display:flex">${I.check(10)}</span>` : active ? '<span style="width:7px;height:7px;border-radius:50%;background:#00E5FF"></span>' : ''}</span>
     <span style="font-size:14px;font-weight:${active ? 600 : 400};color:rgba(255,255,255,${done || active ? .95 : .45})">${t}</span></div>`;
-  return { black: true, html: `<svg width="${w}" height="${h}" style="position:absolute;inset:0">
-      <defs><filter id="deep"><feGaussianBlur stdDeviation="${w * .07}"/></filter><filter id="halo"><feGaussianBlur stdDeviation="${lobe * .55}"/></filter>
-      <filter id="ch"><feGaussianBlur stdDeviation="${cr * .35}"/></filter></defs>
-      <rect width="${w}" height="${h}" fill="#000"/>
-      <g filter="url(#deep)">${deep}</g><g filter="url(#halo)">${halos}</g>${bodies}
-      <path d="${blob(cx, cy, cr * 1.25, 98)}" fill="rgb(102,102,102)" filter="url(#ch)"/><path d="${blob(cx, cy, cr, 99)}" fill="#fff"/>
-    </svg>
-    <div class="content" style="padding:0 22px;justify-content:space-between;padding-bottom:48px">
-      <div style="font-family:Exo2;font-weight:600;font-size:15px;color:rgba(255,255,255,.8)">Close</div>
-      <div style="background:rgb(15,15,15);border:1px solid rgba(255,255,255,.12);border-radius:22px;padding:18px;display:flex;flex-direction:column;gap:12px">
-        <div style="font-family:Exo2;font-weight:700;font-size:15px;letter-spacing:1.5px;color:#fff">RECEIVING THEIR KEYS</div>
-        <div style="font-size:13px;color:rgba(255,255,255,.6)">Keep them still until both finish.</div>
-        <div style="height:8px;border-radius:4px;background:rgba(255,255,255,.12)"><div style="width:57%;height:8px;border-radius:4px;background:rgba(255,255,255,.9)"></div></div>
-        <div style="display:flex;flex-direction:column;gap:7px">${step('See the other phone', true, false)}${step('Receive their keys · 67%', false, true)}
-          ${step('They receive yours', false, false)}${step('Compare the safety code', false, false)}</div>
+  return { black: true, html: `<div style="position:absolute;inset:0;background:#000"></div>
+    <div class="content" style="padding:0 14px 10px;gap:0">
+      <div style="height:${topBar}px;display:flex;align-items:center;justify-content:space-between;padding:0 8px">
+        <div style="font-family:Exo2;font-weight:600;font-size:15px;color:rgba(255,255,255,.8)">Close</div>
+        <div style="font-family:Exo2;font-weight:600;font-size:12px;letter-spacing:2px;color:rgba(255,255,255,.5)">OPTICAL HANDSHAKE</div></div>
+      <div style="flex:1;display:grid;place-items:center"><div style="position:relative;width:${diameter}px;height:${diameter}px">
+        <div style="position:absolute;left:${(diameter - codeSize) / 2}px;top:${(diameter - codeSize) / 2}px;width:${codeSize}px;height:${codeSize}px;border-radius:50%;overflow:hidden">
+          <div style="position:absolute;left:${-(diameter - codeSize) / 2}px;top:${-(diameter - codeSize) / 2}px;width:${diameter}px;height:${diameter}px">${code}</div></div>
+        ${ringSvg}</div></div>
+      <div style="margin:${gap}px 4px 0;background:#0f0f0f;border:1px solid rgba(255,255,255,.12);border-radius:22px;padding:16px;display:flex;flex-direction:column;gap:10px">
+        <div style="font-family:Exo2;font-weight:700;font-size:15px;letter-spacing:1.5px;color:#fff">PAIRED WITH SAM</div>
+        <div style="font-size:13px;color:rgba(255,255,255,.6)">Both phones should show this code. If they don't, remove the contact and try again.</div>
+        <div style="height:6px;border-radius:3px;background:rgba(255,255,255,.12)"><div style="width:100%;height:6px;border-radius:3px;background:rgba(0,229,255,.9)"></div></div>
+        <div style="display:flex;flex-direction:column;gap:6px">${step('See the other phone', true, false)}${step('Read their card', true, false)}${step('They confirm they read ours', true, false)}</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-top:2px">
+          <div><div style="font-family:Exo2;font-weight:600;font-size:10px;letter-spacing:1.5px;color:rgba(255,255,255,.5)">SAFETY CODE</div>
+            <div style="font-family:Michroma;font-size:24px;letter-spacing:3px;color:#fff;margin-top:2px">482 915</div></div>
+          <div style="height:44px;padding:0 22px;border-radius:999px;background:#00E5FF;color:#000;display:flex;align-items:center;font-family:Exo2;font-weight:700;font-size:14px;letter-spacing:2px">DONE</div></div>
       </div></div>` };
 }
 
@@ -409,16 +452,17 @@ function watchScreen(w, h, variant) {
 // ---------- compose ----------
 const DEVICES = {
   iphone: { w: 440, h: 956, screenScale: .74, radius: 50, capTop: 48, h1: 36, p: 18 },
+  iphone63: { w: 402, h: 874, screenScale: .74, radius: 46, capTop: 44, h1: 33, p: 17 },
   ipad: { w: 1032, h: 1376, screenScale: .76, radius: 30, capTop: 52, h1: 50, p: 24 },
   watch: { w: 208, h: 248 },
 };
 const CAPTIONS = {
-  talk: ['Push to talk.<br>Instantly.', 'Hold the orb. Your crew hears you live.'],
+  talk: ['Push to talk.<br>Instantly.', 'Hold the orb. Your crew hears you live, over a post-quantum link.'],
   rx: ['Hear them instantly', 'The moment they key up, even when your phone is locked.'],
   tx: ['The chirp is back', 'Classic push to talk, rebuilt for iPhone.'],
   channels: ['Private lines and<br>talk groups', 'Scan the groups you care about.'],
   invite: ['Invite with a QR code', 'Keys go straight to each member’s device.'],
-  face: ['Pair face to face,<br>by light', 'No servers. No accounts. No phone numbers.'],
+  orbit: ['Pair screen<br>to screen', 'Each phone reads the other’s code. Same safety code on both.'],
 };
 
 function contactsScreen(menuOpen) {
@@ -450,8 +494,7 @@ function contactsScreen(menuOpen) {
 
 function build() {
   const dev = DEVICES[DEVICE];
-  const appW = DEVICE === 'ipad' ? 1032 : DEVICE === 'watch' ? 208 : 440;
-  const appH = DEVICE === 'ipad' ? 1376 : DEVICE === 'watch' ? 248 : 956;
+  const appW = dev.w, appH = dev.h;
   let scr;
   switch (SCREEN) {
     case 'talk': scr = talkScreen(appW, appH, 'idle'); break;
@@ -459,7 +502,7 @@ function build() {
     case 'tx': scr = talkScreen(appW, appH, 'tx'); break;
     case 'channels': scr = channelsScreen(); break;
     case 'invite': scr = inviteScreen(); break;
-    case 'face': scr = facePairScreen(appW, appH); break;
+    case 'orbit': scr = orbitPairScreen(appW, appH); break;
     case 'contacts': scr = contactsScreen(false); break;
     case 'contacts-menu': scr = contactsScreen(true); break;
     case 'watch-idle': scr = watchScreen(appW, appH, 'idle'); break;
@@ -475,7 +518,7 @@ function build() {
   screen.insertAdjacentHTML('beforeend', scr.html);
   if (DEVICE !== 'watch') {
     screen.insertAdjacentHTML('beforeend', `<div class="statusbar"><span>9:41</span><span class="icons">${statusIcons}</span></div>
-      ${DEVICE === 'iphone' ? '<div class="island"></div>' : ''}<div class="home"></div>`);
+      ${DEVICE.startsWith('iphone') ? '<div class="island"></div>' : ''}<div class="home"></div>`);
     if (DEVICE === 'ipad') screen.querySelector('.statusbar').style.padding = '8px 28px 0 30px';
   }
   const root = document.getElementById('root');

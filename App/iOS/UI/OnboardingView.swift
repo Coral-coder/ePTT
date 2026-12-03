@@ -19,7 +19,7 @@ struct OnboardingView: View {
                     .foregroundStyle(.white)
                     .neonGlow(NX.cyan, radius: 14)
                     .accessibilityAddTraits(.isHeader)
-                Text("Push to talk, the Nextel way. Encrypted end to end, with no server in between.")
+                Text("Push to talk, the classic way. Encrypted end to end, with no server in between.")
                     .font(NX.body(16))
                     .foregroundStyle(NX.textDim)
                     .multilineTextAlignment(.center)
