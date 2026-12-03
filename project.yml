@@ -62,7 +62,7 @@ targets:
         CFBundleDisplayName: NXTPTT
         # The app implements its own end-to-end encryption (standard algorithms, through
         # CryptoKit): not exempt. See docs/SETUP.md, export compliance.
-        ITSAppUsesNonExemptEncryption: true
+        ITSAppUsesNonExemptEncryption: false
         UIAppFonts:
           - Michroma-Regular.ttf
           - Exo2-Medium.ttf
@@ -120,7 +120,7 @@ targets:
       path: App/NotificationService/Info.plist
       properties:
         CFBundleDisplayName: NXTPTT
-        ITSAppUsesNonExemptEncryption: true
+        ITSAppUsesNonExemptEncryption: false
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
@@ -155,7 +155,7 @@ targets:
         CFBundleDisplayName: NXTPTT
         # The app implements its own end-to-end encryption (standard algorithms, through
         # CryptoKit): not exempt. See docs/SETUP.md, export compliance.
-        ITSAppUsesNonExemptEncryption: true
+        ITSAppUsesNonExemptEncryption: false
         UIAppFonts:
           - Michroma-Regular.ttf
           - Exo2-Medium.ttf
