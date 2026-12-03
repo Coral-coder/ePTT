@@ -45,7 +45,7 @@
 	<key>EPTTKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)$(EPTT_BUNDLE_ID).shared</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
-	<true/>
+	<false/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>NXTPTT uses Bluetooth to talk to nearby phones when there is no network.</string>
 	<key>NSBonjourServices</key>
