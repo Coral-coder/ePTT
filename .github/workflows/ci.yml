@@ -29,15 +29,15 @@ jobs:
   # so the same tests, the ML-KEM known answers included, also run on an iOS simulator.
   core-apple:
     name: EPTTCore tests (iOS simulator, CryptoKit)
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Select Xcode 26 or later
+      - name: Select Xcode 27 or later
         run: |
-          xcode=$(ls -d /Applications/Xcode_2[6-9]*.app /Applications/Xcode_[3-9][0-9]*.app 2>/dev/null | sort -V | tail -1)
+          xcode=$(ls -d /Applications/Xcode_2[7-9]*.app /Applications/Xcode_[3-9][0-9]*.app 2>/dev/null | grep -v -i beta | sort -V | tail -1)
           if [ -z "$xcode" ]; then
-            echo "::error::No Xcode 26+ on this runner:"; ls -d /Applications/Xcode*.app; exit 1
+            echo "::error::No Xcode 27+ on this runner:"; ls -d /Applications/Xcode*.app; exit 1
           fi
           sudo xcode-select -s "$xcode/Contents/Developer"
           xcodebuild -version
@@ -78,15 +78,15 @@ jobs:
 
   apple-build:
     name: Build iOS + watchOS apps
-    runs-on: macos-15
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
       # ML-KEM (CryptoKit) needs the iOS 26 SDK.
-      - name: Select Xcode 26 or later
+      - name: Select Xcode 27 or later
         run: |
-          xcode=$(ls -d /Applications/Xcode_2[6-9]*.app /Applications/Xcode_[3-9][0-9]*.app 2>/dev/null | sort -V | tail -1)
+          xcode=$(ls -d /Applications/Xcode_2[7-9]*.app /Applications/Xcode_[3-9][0-9]*.app 2>/dev/null | grep -v -i beta | sort -V | tail -1)
           if [ -z "$xcode" ]; then
-            echo "::error::No Xcode 26+ on this runner:"; ls -d /Applications/Xcode*.app; exit 1
+            echo "::error::No Xcode 27+ on this runner:"; ls -d /Applications/Xcode*.app; exit 1
           fi
           sudo xcode-select -s "$xcode/Contents/Developer"
           xcodebuild -version
