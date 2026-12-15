@@ -3,10 +3,12 @@ import EPTTCore
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
+    @ObservedObject private var messages = MessageStore.shared
 
     var body: some View {
         Group {
             switch model.tab {
+            case .messages: MessagesView()
             case .talk: TalkView()
             case .channels: ChannelsView()
             case .pair: PairView()
@@ -15,7 +17,10 @@ struct RootView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            NeonTabBar(selection: $model.tab)
+            // A conversation has its own bar at the bottom, as in Messages.
+            if !(model.tab == .messages && messages.openConversation != nil) {
+                NeonTabBar(selection: $model.tab)
+            }
         }
         .overlay(alignment: .top) { BannerView() }
         .alert(model.linkPrompt?.title ?? "", isPresented: Binding(

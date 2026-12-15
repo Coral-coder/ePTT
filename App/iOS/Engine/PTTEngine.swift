@@ -314,6 +314,47 @@ final class PTTEngine {
     /// Burst packets that arrived before their BURST_START could be opened.
     private var earlyPackets = ExpiringQueue<MessageID, (Data, PeerPath?)>()
 
+    // Text and picture messages (PROTOCOL.md §7.1): bursts like voice, kept apart from the
+    // floor, the talk button and the voice reception, so they never interrupt a conversation.
+    /// Ours, being sent: every sealed packet, start to end, kept until delivery is settled.
+    fileprivate struct ContentSend {
+        let localID: UUID
+        let channel: Channel
+        let burst: MessageID
+        let codec: VoiceCodecID
+        let packets: [Data]
+        var delivered: Set<SenderID> = []
+        var unsecured: [String] = []
+        var padHeld: Set<String> = []
+        var endedAt = Date()
+        var resent = false
+        /// Members whose receipt for it came back.
+        var confirmed: Set<SenderID> = []
+    }
+    fileprivate var contentSends: [MessageID: ContentSend] = [:]
+    /// Theirs, arriving: chunks collected until the item is whole.
+    fileprivate struct ContentReception {
+        let channel: Channel
+        let sender: SenderID
+        let codec: VoiceCodecID
+        var assembly: ContentAssembly
+        let route: Route
+        let startedAt = Date()
+    }
+    fileprivate var contentRx: [MessageID: ContentReception] = [:]
+    /// Recently completed ones: copies are dropped, and a resend gets its receipt again.
+    fileprivate struct ContentDone {
+        let sender: SenderID
+        let at: Date
+        var lastReceipt = Date.distantPast
+        var keyForgotten = false
+    }
+    fileprivate var contentDone: [MessageID: ContentDone] = [:]
+    /// When each peer last sent a receipt (not an away HELLO).
+    fileprivate var contentReceiptAt: [SenderID: Date] = [:]
+    /// Called with every text or picture that arrives, and every change in how ours went.
+    var onContent: ((ContentEvent) -> Void)?
+
     private var audioActive = false
     /// Set when a wake push was accepted; cleared when its burst arrives.
     private var pendingWake: (talker: String, deadline: Date)?
@@ -520,6 +561,7 @@ final class PTTEngine {
             }
             earlyVoice.expire(now: now)
             earlyPackets.expire(now: now)
+            expireContent(now: now)
             if rotatePrekeysIfNeeded() { announceReachability() }
             takeOneTimeKeysUsedElsewhere()
             if prekeys.oneTime.purge(now: now) { saveOneTimeKeys() }
@@ -1310,6 +1352,9 @@ final class PTTEngine {
             }
             saveOneTimeKeys()
         }
+        // Text and picture messages go their own way, whoever is in charge: the watch doesn't
+        // take them, so this phone does.
+        if handleContent(inbound, from: endpoint, relayed: relayed) { return }
         // The watch has taken over: no links, no playing, no answering. Other messages (cards,
         // group invites) are still applied.
         if state.watchPrimary {
@@ -2469,6 +2514,8 @@ final class PTTEngine {
             topUpOneTimeKeys(for: contact, theyHold: hello.heldOneTimeKeys.map(Int.init))
         }
         if hello.isReceipt || hello.isAway { lastReceipt[sender] = Date() }
+        // A text or picture counts as delivered on a real receipt only, never on going away.
+        if hello.isReceipt { contentReceiptAt[sender] = Date() }
         if hello.isAway {
             // Their app went to the background: its sockets are about to go quiet. Reach it by
             // push or relay from now on, until it says hello again.
@@ -2502,6 +2549,7 @@ final class PTTEngine {
         lastPath[sender] = endpoint
         guard !wasLinked, let contact = self.contact(sender) else { return }
         deliverBacklog(to: sender)
+        deliverContent(to: sender)
         // Re-offer group invites: cheap, idempotent, and covers members who were offline.
         for channel in state.channels where channel.kind == .group && channel.members.contains(contact.id) {
             sendInvite(channel, to: contact)
@@ -4254,7 +4302,7 @@ final class PTTEngine {
                              receipt: Bool = false) -> Data? {
         // Not under keys whose link cell is still to be zeroed in the pad file (PADLINK.md §6.3).
         guard !padKeysHeldBack(contact.id) else { return nil }
-        var flags: UInt8 = (replyRequested ? Hello.replyRequested : 0) | Hello.sendsReceipts
+        var flags: UInt8 = (replyRequested ? Hello.replyRequested : 0) | Hello.sendsReceipts | Hello.receivesMessages
         if away { flags |= Hello.away }
         if receipt { flags |= Hello.receipt }
         if isQuiet {
@@ -4543,8 +4591,9 @@ final class PTTEngine {
             if !relayQueue.isEmpty { playNextRelayed() }
             return
         }
+        let doneBefore = contentDone.count
         for packet in inner { handleInner(packet, from: nil, relayed: true) }
-        if rx != nil { RelayInbox.markRelayed(inner, record: next.record) }
+        if rx != nil || contentDone.count != doneBefore { RelayInbox.markRelayed(inner, record: next.record) }
         if let relay { Task { await relay.delete(recordName: next.record) } }
         // Not playable (e.g. not addressed to this device, or sealed to a deleted prekey): move on.
         if rx == nil, !relayQueue.isEmpty { playNextRelayed() }
@@ -5010,6 +5059,393 @@ private final class WakeAnswer: @unchecked Sendable {
             if finished { return (true, _name) }
             late = true
             return (false, nil)
+        }
+    }
+}
+
+// MARK: - Text and picture messages (PROTOCOL.md §7.1)
+
+/// What the message screens learn from the engine.
+enum ContentEvent {
+    case received(ReceivedContent)
+    /// How one of ours went, once that is settled.
+    case sent(id: UUID, legs: [TransferRecord.Leg])
+}
+
+/// A text or picture that arrived, whole.
+struct ReceivedContent {
+    /// The burst's message ID, hex: copies of the same message (live, then from the relay) share it.
+    let burst: String
+    let channelID: ChannelID
+    let from: IdentityID
+    let fromName: String
+    let codec: VoiceCodecID
+    let data: Data
+    let date: Date
+    let route: Route
+}
+
+extension PTTEngine {
+    /// Packets per batch for a picture, and the gap between batches, so a few hundred packets
+    /// don't all hit the socket at once.
+    fileprivate static let contentBatch = 16
+    fileprivate static let contentGapMs = 15
+    /// An item that hasn't come together is kept this long, so its relay copy can still finish it.
+    fileprivate static let contentRxLifetime: TimeInterval = 600
+    /// A finished item's burst key is kept this long, to answer a resend with its receipt again.
+    fileprivate static let contentKeyLifetime: TimeInterval = 15
+
+    /// Sends a text (UTF-8) or a picture (JPEG) to everyone on a channel. `id` names it in the
+    /// `.sent` event that says how it went.
+    func sendContent(_ data: Data, codec: VoiceCodecID, on channelID: ChannelID, id: UUID) {
+        queue.async { [self] in startContent(data, codec: codec, on: channelID, id: id) }
+    }
+
+    fileprivate func reportContent(_ id: UUID, _ legs: [TransferRecord.Leg]) {
+        let event = ContentEvent.sent(id: id, legs: legs)
+        DispatchQueue.main.async { [weak self] in self?.onContent?(event) }
+    }
+
+    fileprivate static func unsecuredLeg(_ name: String, padHeld: Bool) -> TransferRecord.Leg {
+        .init(peer: name, route: .failed,
+              reason: padHeld
+                ? "not sent: the link with them is being secured with the one-time pad"
+                : "not sent: the post-quantum link with them isn't set up yet (it sets itself up "
+                    + "the next time you're both online)")
+    }
+
+    fileprivate func startContent(_ data: Data, codec: VoiceCodecID, on channelID: ChannelID, id: UUID) {
+        guard var channel = self.channel(channelID) else {
+            reportContent(id, [.init(peer: "", route: .failed, reason: "that conversation no longer exists")])
+            return
+        }
+        guard let chunks = ContentBurst.chunks(data, codec: codec) else {
+            reportContent(id, [.init(peer: displayName(of: channel), route: .failed,
+                                     reason: codec == .text ? "the text is too long" : "the picture is too big")])
+            return
+        }
+        // Sealed exactly like a voice burst: a fresh burst key to each member, through one of
+        // their one-time keys (else their signed prekey) and our post-quantum session secret.
+        var targets: [SealTarget] = []
+        var secured: [IdentityID] = []
+        var unsecured: [String] = []
+        var padHeld: Set<String> = []
+        for member in channel.members {
+            guard let i = contactsBySender[member.senderID] else { continue }
+            if let target = sealTarget(forContactAt: i) {
+                targets.append(target)
+                secured.append(member)
+            } else {
+                let contact = state.contacts[i]
+                unsecured.append(contact.name)
+                if padHolds(contact.id) { padHeld.insert(contact.name) }
+                noteLink(contact.id, "message: can't send yet, \(securingReason(contact))")
+                rekeyIfDue(contact)
+            }
+        }
+        guard !targets.isEmpty else {
+            reportContent(id, unsecured.map { PTTEngine.unsecuredLeg($0, padHeld: padHeld.contains($0)) })
+            return
+        }
+        save()   // one-time keys were used up
+        channel.members = secured
+        do {
+            let burst = MessageID.random()
+            let outgoing = try OutgoingBurst(identity: identity, channelID: channel.id, burstID: burst,
+                                             timestamp: currentTimestamp(), targets: targets, codec: codec,
+                                             sampleRate: 0, frameMilliseconds: 0)
+            let group = channel.kind == .group
+            var packets = [try builder.seal(.burstStart, plaintext: outgoing.start.encoded, keys: channel.keys,
+                                            messageID: burst)]
+            for (i, chunk) in chunks.enumerated() {
+                packets.append(try builder.sealBurst(.voice, plaintext: VoiceBody.encode([chunk]), keys: channel.keys,
+                                                     burstID: burst, burstKey: outgoing.burstKey, seq: UInt32(i),
+                                                     group: group))
+            }
+            let end = BurstEnd(timestamp: currentTimestamp(), frameCount: UInt32(chunks.count))
+            packets.append(try builder.sealBurst(.burstEnd, plaintext: end.encoded, keys: channel.keys, burstID: burst,
+                                                 burstKey: outgoing.burstKey, seq: UInt32(chunks.count), group: group))
+            var c = ContentSend(localID: id, channel: channel, burst: burst, codec: codec, packets: packets)
+            c.unsecured = unsecured
+            c.padHeld = padHeld
+            for member in channel.members {
+                guard let contact = self.contact(id: member) else { continue }
+                if isLinked(contact.senderID), links[contact.senderID] != nil {
+                    c.delivered.insert(contact.senderID)
+                } else {
+                    // Their last known addresses may still work: if they answer, it goes straight
+                    // to them (deliverContent); otherwise it goes through the relay.
+                    sendHello(to: contact, replyRequested: true, endpoints: [],
+                              candidates: contact.reachability.candidates)
+                }
+            }
+            contentSends[burst] = c
+            let duration = transmitContent(packets, to: c.delivered)
+            contentSends[burst]?.endedAt = Date().addingTimeInterval(duration)
+            // From the lock screen iOS may suspend us soon: ask for time to settle delivery.
+            let background = UIApplication.shared.beginBackgroundTask(withName: "Deliver message")
+            queue.asyncAfter(deadline: .now() + duration + PTTEngine.receiptWait) { [weak self] in
+                guard let self else {
+                    UIApplication.shared.endBackgroundTask(background)
+                    return
+                }
+                self.checkContent(burst) { UIApplication.shared.endBackgroundTask(background) }
+            }
+        } catch {
+            log.error("Could not seal a message: \(error.localizedDescription, privacy: .public)")
+            reportContent(id, [.init(peer: displayName(of: channel), route: .failed, reason: "it could not be sealed")])
+        }
+    }
+
+    /// Sends a whole item over live links, in batches. Returns how long that takes.
+    @discardableResult
+    fileprivate func transmitContent(_ packets: [Data], to senders: Set<SenderID>) -> TimeInterval {
+        guard !senders.isEmpty, let start = packets.first, let end = packets.last, packets.count >= 3 else { return 0 }
+        send(start, to: senders)
+        let rest = Array(packets.dropFirst())
+        let batches = stride(from: 0, to: rest.count, by: PTTEngine.contentBatch).map {
+            Array(rest[$0 ..< min($0 + PTTEngine.contentBatch, rest.count)])
+        }
+        // The start once more just before the chunks, so a lost first copy doesn't cost the item.
+        for (n, batch) in batches.enumerated() {
+            queue.asyncAfter(deadline: .now() + .milliseconds(30 + PTTEngine.contentGapMs * n)) { [weak self] in
+                guard let self else { return }
+                if n == 0 { self.send(start, to: senders) }
+                for packet in batch { self.send(packet, to: senders) }
+            }
+        }
+        // The end twice more after the last batch; receivers drop the copies.
+        let last = 30 + PTTEngine.contentGapMs * batches.count
+        for k in 1...2 {
+            queue.asyncAfter(deadline: .now() + .milliseconds(last + 40 * k)) { [weak self] in
+                self?.send(end, to: senders)
+            }
+        }
+        return Double(last + 80) / 1000
+    }
+
+    /// A member just became reachable: they get every item still being delivered.
+    fileprivate func deliverContent(to sender: SenderID) {
+        for (burst, c) in contentSends where !c.delivered.contains(sender)
+            && c.channel.members.contains(where: { $0.senderID == sender }) {
+            contentSends[burst]?.delivered.insert(sender)
+            transmitContent(c.packets, to: [sender])
+        }
+    }
+
+    fileprivate func noteContentReceipts(_ burst: MessageID) {
+        guard var c = contentSends[burst] else { return }
+        // Their receipt goes out when the item is whole, so it can't come before we sent the end.
+        let since = c.endedAt.addingTimeInterval(-0.3)
+        for s in c.delivered where (contentReceiptAt[s] ?? .distantPast) >= since { c.confirmed.insert(s) }
+        contentSends[burst] = c
+    }
+
+    /// After the item went out: anyone still live who didn't confirm it gets it once more (a
+    /// chunk may have been lost); then delivery is settled.
+    fileprivate func checkContent(_ burst: MessageID, done: @escaping () -> Void) {
+        noteContentReceipts(burst)
+        guard let c = contentSends[burst] else {
+            done()
+            return
+        }
+        let again = c.delivered.subtracting(c.confirmed).filter { links[$0] != nil }
+        guard !c.resent, !again.isEmpty else {
+            finishContent(burst, done: done)
+            return
+        }
+        contentSends[burst]?.resent = true
+        let duration = transmitContent(c.packets, to: again)
+        contentSends[burst]?.endedAt = Date().addingTimeInterval(duration)
+        queue.asyncAfter(deadline: .now() + duration + PTTEngine.receiptWait) { [weak self] in
+            guard let self else {
+                done()
+                return
+            }
+            self.noteContentReceipts(burst)
+            self.finishContent(burst, done: done)
+        }
+    }
+
+    /// Says how it went, and leaves it in the iCloud relay for anyone it didn't reach directly.
+    fileprivate func finishContent(_ burst: MessageID, done: @escaping () -> Void) {
+        guard let c = contentSends.removeValue(forKey: burst) else {
+            done()
+            return
+        }
+        var legs: [TransferRecord.Leg] = []
+        var missed: [Contact] = []
+        for member in c.channel.members {
+            guard let contact = self.contact(id: member) else { continue }
+            let s = contact.senderID
+            if c.confirmed.contains(s), let path = links[s]?.endpoint ?? lastPath[s] {
+                legs.append(.init(peer: contact.name, route: PTTEngine.route(for: path)))
+            } else {
+                missed.append(contact)
+            }
+        }
+        for name in c.unsecured { legs.append(PTTEngine.unsecuredLeg(name, padHeld: c.padHeld.contains(name))) }
+        var relayable: [(contact: Contact, mailbox: Data)] = []
+        let payload = missed.isEmpty ? nil : Relay.encode(packets: shieldAll(c.packets))
+        for contact in missed {
+            var reason: String?
+            if payload == nil {
+                reason = "it is too big for the iCloud relay"
+            } else if relay == nil {
+                reason = "no direct connection, and the iCloud relay is unavailable (sign in to iCloud)"
+            } else if !state.settings.relayEnabled {
+                reason = "no direct connection, and the iCloud relay is off in Settings"
+            } else if contact.reachability.relayMailbox == nil {
+                reason = "no direct connection, and they haven't shared a relay mailbox yet (have them open the app)"
+            }
+            if let reason {
+                legs.append(.init(peer: contact.name, route: .failed, reason: reason))
+            } else if let mailbox = contact.reachability.relayMailbox {
+                relayable.append((contact, mailbox))
+            }
+        }
+        guard let relay, let payload, !relayable.isEmpty else {
+            reportContent(c.localID, legs)
+            done()
+            return
+        }
+        let directLegs = legs
+        // An older NXT on their side takes the relay copy but can't show it: say so.
+        var notes: [IdentityID: String] = [:]
+        for (contact, _) in relayable where contact.receivesMessages != true {
+            notes[contact.id] = "they may need the NXT update to see it"
+        }
+        let id = c.localID
+        Task { [weak self] in
+            var relayedLegs: [TransferRecord.Leg] = []
+            var uploads: [String: Date] = [:]
+            for (contact, mailbox) in relayable {
+                do {
+                    let name = try await relay.upload(payload: payload, tag: Relay.tag(mailbox: mailbox))
+                    uploads[name] = Date().addingTimeInterval(Relay.lifetime)
+                    relayedLegs.append(.init(peer: contact.name, route: .relay, reason: notes[contact.id]))
+                } catch {
+                    relayedLegs.append(.init(peer: contact.name, route: .failed,
+                                             reason: "iCloud relay upload failed: \(CloudRelay.describe(error))"))
+                }
+            }
+            self?.queue.async {
+                guard let self else { return }
+                self.state.relayUploads.merge(uploads) { a, _ in a }
+                self.save()
+                self.reportContent(id, directLegs + relayedLegs)
+                done()
+            }
+        }
+    }
+
+    /// Text and picture bursts, from any path; false for anything else (voice goes on as before).
+    fileprivate func handleContent(_ inbound: InboundPacket, from endpoint: PeerPath?, relayed: Bool) -> Bool {
+        let burst = inbound.header.messageID
+        let sender = inbound.header.senderID
+        switch inbound.message {
+        case .burstStart(let start):
+            guard start.codec.isContent else { return false }
+            if contentDone[burst] != nil {
+                contentReceipt(burst, to: sender, at: endpoint)
+                return true
+            }
+            if contentRx[burst] == nil {
+                contentRx[burst] = ContentReception(channel: inbound.channel, sender: sender, codec: start.codec,
+                                                    assembly: ContentAssembly(codec: start.codec),
+                                                    route: relayed ? .relay : PTTEngine.route(for: endpoint))
+            }
+            // Chunks that overtook the start.
+            for (packet, from) in earlyPackets.take(burst) { handleInner(packet, from: from) }
+            return true
+        case .voice(let index, let frames):
+            if let done = contentDone[burst], done.sender == sender {
+                contentReceipt(burst, to: sender, at: endpoint)
+                return true
+            }
+            guard var r = contentRx[burst], r.sender == sender else { return false }
+            r.assembly.add(index: index, frames: frames)
+            contentRx[burst] = r
+            completeContent(burst, from: endpoint)
+            return true
+        case .burstEnd(let end):
+            if let done = contentDone[burst], done.sender == sender {
+                contentReceipt(burst, to: sender, at: endpoint)
+                return true
+            }
+            guard var r = contentRx[burst], r.sender == sender else { return false }
+            r.assembly.end(frameCount: end.frameCount)
+            contentRx[burst] = r
+            completeContent(burst, from: endpoint)
+            return true
+        default:
+            return false
+        }
+    }
+
+    fileprivate func completeContent(_ burst: MessageID, from endpoint: PeerPath?) {
+        guard let r = contentRx[burst] else { return }
+        let data = r.assembly.assembled()
+        if r.assembly.isBroken || (r.assembly.isComplete && data == nil) {
+            // Nothing an honest sender makes: drop it, and send no receipt.
+            contentRx[burst] = nil
+            processor.forgetBurst(sender: r.sender, burst: burst)
+            if let contact = self.contact(r.sender) { noteLink(contact.id, "dropped a malformed message") }
+            return
+        }
+        guard let data else { return }
+        contentRx[burst] = nil
+        contentDone[burst] = ContentDone(sender: r.sender, at: Date())
+        // The whole message is here: its one-time key goes now.
+        if let keyID = oneTimeKeyForBurst.removeValue(forKey: burst) {
+            prekeys.oneTime.consume(keyID)
+            saveOneTimeKeys()
+        }
+        contentReceipt(burst, to: r.sender, at: endpoint)
+        guard let contact = self.contact(r.sender) else { return }
+        let item = ReceivedContent(burst: burst.description, channelID: r.channel.id, from: contact.id,
+                                   fromName: contact.name, codec: r.codec, data: data, date: Date(), route: r.route)
+        DispatchQueue.main.async { [weak self] in self?.onContent?(.received(item)) }
+        guard !isForeground else { return }
+        // Announced without what it says: it burns once read, and a notification would keep it.
+        let quiet = holds(r.sender)
+        let title = r.channel.kind == .group ? "\(contact.name) · \(displayName(of: r.channel))" : contact.name
+        let body = r.codec == .jpeg ? "Photo" : "Message"
+        let thread = r.channel.id.description
+        DispatchQueue.main.async {
+            let note = UNMutableNotificationContent()
+            note.title = title
+            note.body = body
+            note.sound = quiet ? nil : .default
+            note.threadIdentifier = thread
+            note.userInfo["eptt.messages"] = thread
+            UNUserNotificationCenter.current().add(
+                UNNotificationRequest(identifier: UUID().uuidString, content: note, trigger: nil))
+        }
+    }
+
+    /// Tells the sender a finished item arrived (again, if they resend it). Live paths only.
+    fileprivate func contentReceipt(_ burst: MessageID, to sender: SenderID, at endpoint: PeerPath?) {
+        guard let endpoint, var done = contentDone[burst], Date().timeIntervalSince(done.lastReceipt) > 0.5,
+              let contact = self.contact(sender) else { return }
+        done.lastReceipt = Date()
+        contentDone[burst] = done
+        sendHello(to: contact, endpoints: [endpoint], receipt: true)
+    }
+
+    fileprivate func expireContent(now: Date) {
+        for (burst, r) in contentRx where now.timeIntervalSince(r.startedAt) > PTTEngine.contentRxLifetime {
+            contentRx[burst] = nil
+            processor.forgetBurst(sender: r.sender, burst: burst)
+        }
+        for (burst, done) in contentDone {
+            let age = now.timeIntervalSince(done.at)
+            if age > Relay.lifetime {
+                contentDone[burst] = nil
+            } else if age > PTTEngine.contentKeyLifetime, !done.keyForgotten {
+                processor.forgetBurst(sender: done.sender, burst: burst)
+                contentDone[burst]?.keyForgotten = true
+            }
         }
     }
 }

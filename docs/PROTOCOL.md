@@ -74,7 +74,7 @@ tag: u8 | length: u16 | value: length bytes
 | 0x09 | flags | u8, meaning depends on the message |
 | 0x0A | relay_mailbox | 16 bytes, secret relay mailbox ID (§11) |
 | 0x0B | apns_watch_token | bytes: the Apple Watch app's remote-notification token (§11) |
-| 0x10 | codec | u8: 1 = Opus, 2 = PCM signed 16-bit little-endian |
+| 0x10 | codec | u8: 1 = Opus, 2 = PCM signed 16-bit little-endian, 3 = text (UTF-8), 4 = JPEG picture (§7.1) |
 | 0x11 | sample_rate | u32, in Hz |
 | 0x12 | frame_ms | u8, milliseconds of audio per frame |
 | 0x13 | signature | 64 bytes, Ed25519 |
@@ -479,7 +479,7 @@ A receiver drops a packet without responding when any of these hold:
 
 | Type | Name | seq | Plaintext |
 | --- | --- | --- | --- |
-| 0x01 | HELLO | 0 | TLV: name, timestamp, apns_ptt_token?, apns_device_token?, apns_env?, candidate*, apns_topic?, flags, relay_mailbox?, apns_watch_token?, prekey?, held_one_time_keys?. Flags: bit 0 = "reply with a HELLO"; bit 1 = the sender is on Do Not Disturb; bit 2 (with bit 1) = you, the recipient, break through it; bit 3 = the sender's app is going to the background; bit 4 = the sender sends receipts; bit 5 = this HELLO is a receipt (see §7, Delivery). **Direct only.** |
+| 0x01 | HELLO | 0 | TLV: name, timestamp, apns_ptt_token?, apns_device_token?, apns_env?, candidate*, apns_topic?, flags, relay_mailbox?, apns_watch_token?, prekey?, held_one_time_keys?. Flags: bit 0 = "reply with a HELLO"; bit 1 = the sender is on Do Not Disturb; bit 2 (with bit 1) = you, the recipient, break through it; bit 3 = the sender's app is going to the background; bit 4 = the sender sends receipts; bit 5 = this HELLO is a receipt (see §7, Delivery); bit 6 = the sender can show texts and pictures (§7.1). **Direct only.** |
 | 0x02 | BURST_START | 0 | TLV: timestamp, codec, sample_rate, frame_ms, signature, ephemeral_pk, envelope+ (one per recipient, §6.2), flags? |
 | 0x03 | VOICE | index of the first frame | `count: u8`, then `count` × (`len: u16`, frame bytes) |
 | 0x04 | BURST_END | total frame count | TLV: timestamp, frame_count |
@@ -778,6 +778,31 @@ and whoever still finds it in a list it keeps rekeys it out (§5.2).
     also counts as its receipt. A backgrounded app sends no keep-alives.
   - The talker beeps once (one beep of the incoming tone) for the first receipt
     that arrives within 5 s of BURST_END.
+
+### 7.1 Texts and pictures
+
+A text or a picture is a burst like a voice message, sealed and delivered the same way
+(live, backlog, then relay), with these differences:
+
+- BURST_START carries codec 3 (text, UTF-8, at most 4096 bytes) or 4 (JPEG, at most
+  400 000 bytes); sample_rate and frame_ms are 0. The content is cut into chunks of at
+  most 880 bytes. VOICE packet i carries chunk i alone (seq = i, count = 1), and
+  BURST_END's frame_count is the number of chunks.
+- The sender sends BURST_START, the chunks in batches of 16 about 15 ms apart, and
+  BURST_END three times. There is no floor control: a content burst never takes or
+  yields the channel.
+- A receiver keeps chunks by index, drops copies, and accepts the content once every
+  chunk up to frame_count has arrived. Anything out of range, oversized, or text that
+  isn't UTF-8 drops the whole burst. It sends one receipt (HELLO bit 5) only when the
+  content is complete, and again if the same burst arrives later.
+- About 1.5 s after the last packet, the sender sends the burst once more to members
+  still linked and without a receipt; members still without one get it through the
+  relay. Watches never send receipts for content, so a phone gets its relay copy.
+- A notification for a text or picture never includes its content. Devices delete a
+  read message unless the user keeps it (burn after reading); this is local and not on
+  the wire.
+- Devices that set HELLO bit 6 show content. Older ones drop codecs 3 and 4 as
+  malformed.
 
 ## 8. Wake through APNs (iOS peers)
 

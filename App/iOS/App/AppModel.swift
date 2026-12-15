@@ -9,7 +9,8 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var snapshot = EngineSnapshot()
     @Published var banner: String?
-    @Published var tab: NXTab = .talk
+    /// Messages is home: the conversations, each with its own talk button.
+    @Published var tab: NXTab = .messages
     /// Someone on another channel just talked to us: for a few seconds the talk button (Pinned
     /// layout) or the reply bar (Talk board) answers them.
     @Published private(set) var replyTarget: ReplyTarget?
@@ -39,6 +40,9 @@ final class AppModel: ObservableObject {
         }
         engine.onEvent = { [weak self] event in
             Task { @MainActor in self?.show(event) }
+        }
+        engine.onContent = { event in
+            Task { @MainActor in MessageStore.shared.handle(event) }
         }
         engine.onWatchAudio = { [weak self] pcm in
             Task { @MainActor in self?.watch.sendAudio(pcm) }

@@ -497,6 +497,26 @@ enum RelayInbox {
         return nil
     }
 
+    /// A relayed text or picture message (PROTOCOL.md §7.1): who sent it and which kind, never
+    /// what it says. The app opens it from the relay, and it burns once read. Nil if the payload
+    /// isn't one for us.
+    static func contentSender(in payload: Data, with sync: WatchSync)
+        -> (talker: String, channel: String, picture: Bool, sender: SenderID)? {
+        guard let local = try? LocalIdentity(signingSeed: sync.signingSeed, keyAgreementSeed: sync.keyAgreementSeed),
+              let packets = try? Relay.decode(payload) else { return nil }
+        var processor = PacketProcessor(local: local, agreement: sync.keyAgreement(local))
+        for packet in packets {
+            guard let inbound = sync.open(packet, processor: &processor),
+                  case .burstStart(let start) = inbound.message, start.codec.isContent else { continue }
+            if let keyID = inbound.openedKeyID, OneTimeKeyStore.isOneTime(keyID) { noteOneTimeKeyUsed(keyID) }
+            let sender = inbound.header.senderID
+            guard !sync.isBlocked(sender) else { return nil }
+            let talker = sync.contacts.first { $0.senderID == sender }?.name ?? "NXTPTT"
+            return (talker, inbound.channel.kind == .group ? inbound.channel.name : talker, start.codec == .jpeg, sender)
+        }
+        return nil
+    }
+
     // MARK: - Pad-sealed texts kept for the app (docs/PADLINK.md §8, Delivery)
 
     /// A text sealed with a one-time pad is opened only by the app, while it is on screen: the

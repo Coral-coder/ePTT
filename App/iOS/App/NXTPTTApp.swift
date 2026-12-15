@@ -23,6 +23,8 @@ struct NXTPTTApp: App {
             AppModel.shared.engine.setForeground(phase == .active)
             if phase == .active { AppModel.shared.engine.resume() }
             if phase == .background { AppModel.shared.engine.goingToBackground() }
+            // Burn after reading: what was read goes as soon as the app leaves the screen.
+            if phase == .background { MessageStore.shared.burnRead(in: nil) }
         }
     }
 }
@@ -92,6 +94,10 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
+        let content = response.notification.request.content
+        if content.threadIdentifier == "messages" || content.userInfo["eptt.messages"] != nil {
+            Task { @MainActor in AppModel.shared.tab = .messages }
+        }
         // Tapping a voice message plays it in full (a notification sound stops at 30 s).
         if let record = CloudRelay.recordName(inNotification: response.notification.request.content.userInfo) {
             AppModel.shared.engine.replayRelayed(record: record)

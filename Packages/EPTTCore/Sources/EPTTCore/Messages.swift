@@ -24,6 +24,8 @@ public struct Hello: Equatable {
     public static let sendsReceipts: UInt8 = 0x10
     /// This HELLO is a receipt for a burst just heard (its start or its end).
     public static let receipt: UInt8 = 0x20
+    /// The sender's app opens text and picture messages (content bursts, PROTOCOL.md §7.1).
+    public static let receivesMessages: UInt8 = 0x40
 
     public var name: String
     public var timestamp: UInt64
@@ -48,6 +50,7 @@ public struct Hello: Equatable {
     public var isAway: Bool { flags & Hello.away != 0 }
     public var sendsReceipts: Bool { flags & Hello.sendsReceipts != 0 }
     public var isReceipt: Bool { flags & Hello.receipt != 0 }
+    public var receivesMessages: Bool { flags & Hello.receivesMessages != 0 }
 
     public var encoded: Data {
         var b = TLVBuilder()
@@ -72,6 +75,13 @@ public struct Hello: Equatable {
 public enum VoiceCodecID: UInt8, Codable {
     case opus = 1
     case pcm16 = 2
+    /// A text message (UTF-8) sent as a burst: PROTOCOL.md §7.1, content bursts.
+    case text = 3
+    /// A picture message (JPEG) sent as a burst.
+    case jpeg = 4
+
+    /// Text or a picture rather than audio: the frames are chunks of one item, not sound.
+    public var isContent: Bool { self == .text || self == .jpeg }
 }
 
 /// BURST_START (0x02): opens a signed transmission and carries its per-recipient key envelopes.

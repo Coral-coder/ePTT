@@ -4,12 +4,13 @@ import EPTTCore
 // MARK: - Tabs
 
 enum NXTab: String, CaseIterable, Identifiable {
-    case talk, channels, pair, activity, settings
+    case messages, talk, channels, pair, activity, settings
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
+        case .messages: return "Messages"
         case .talk: return "Talk"
         case .channels: return "Channels"
         case .pair: return "Contacts"
@@ -20,6 +21,7 @@ enum NXTab: String, CaseIterable, Identifiable {
 
     var symbol: String {
         switch self {
+        case .messages: return "message"
         case .talk: return "mic"
         case .channels: return "list.bullet"
         case .pair: return "person.2"
@@ -46,6 +48,8 @@ struct NeonTabBar: View {
                         Text(tab.title)
                             .font(NX.label(11, .semibold, relativeTo: .caption2))
                             .tracking(0.6)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
                     }
                     .foregroundStyle(active ? Color(hex: 0xAEFCFF) : Color(hex: 0x6FA9B8))
                     .shadow(color: active ? NX.cyan : .clear, radius: 6)
