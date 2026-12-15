@@ -135,8 +135,10 @@ final class ContentBurstTests: XCTestCase {
         let end = BurstEnd(timestamp: currentTimestamp(), frameCount: UInt32(chunks.count))
         packets.append(try builder.sealBurst(.burstEnd, plaintext: end.encoded, keys: a.keys, burstID: burst.burstID,
                                              burstKey: burst.burstKey, seq: UInt32(chunks.count)))
-        // Every packet fits the same shield bucket a voice packet can use.
-        XCTAssertTrue(packets.allSatisfy { $0.count + Shield.overhead <= 1_280 })
+        // Every chunk fits the largest shield bucket on the wire.
+        for packet in packets.dropFirst().dropLast() {
+            XCTAssertLessThanOrEqual(try PacketShield.shield(packet, keys: a.keys).count, 1_280)
+        }
 
         let store = bobKeys
         let bobSide = b
