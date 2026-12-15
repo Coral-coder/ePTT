@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		01407DC5CA759755EF3CC374 /* RelayInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DF053F9471D6B0FC2198E4E /* RelayInbox.swift */; };
 		0372DE70FB56FF9FAA1F25D8 /* WatchProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09427238BAEB427DD8DAAC7C /* WatchProtocol.swift */; };
+		048E32CF022F8044FFF54245 /* MessageStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BD40AD0FCF3A21D07D30CB8 /* MessageStore.swift */; };
 		140445E2C96F7A09C8021C87 /* PTTEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AC3817AC8CB636667D7340D /* PTTEngine.swift */; };
 		14D7602921593D983C1F9895 /* VoiceCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB79D2E432560F598AE275FF /* VoiceCodec.swift */; };
 		16CD6B4B382D10EC22ACA38F /* Hind-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 0CAE6B4531BEC9AA6608A108 /* Hind-Medium.ttf */; };
@@ -66,6 +67,7 @@
 		A447483C481CDCB0CDF5B1CA /* Hind-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 4D2CA08401587C4C4AFD4217 /* Hind-Regular.ttf */; };
 		A50DB72278D48928CC70B534 /* Tones.swift in Sources */ = {isa = PBXBuildFile; fileRef = C66904B734B15FAC62F2080B /* Tones.swift */; };
 		A6094EC00DFEA8083F7F12CD /* AudioLevelMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFBE35FE3FBB576142E2C563 /* AudioLevelMeter.swift */; };
+		A82CBF38FC522E2C09F97FB7 /* MessagesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD796EDF8CA7351A48A0CC23 /* MessagesView.swift */; };
 		A8754511BE62CB5CE8275691 /* WatchProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09427238BAEB427DD8DAAC7C /* WatchProtocol.swift */; };
 		AA5712D7435E633C27F4536A /* VoiceCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB79D2E432560F598AE275FF /* VoiceCodec.swift */; };
 		B5999114D66376CDC4304B26 /* WatchEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9395F106355F1105B629D685 /* WatchEngine.swift */; };
@@ -148,6 +150,7 @@
 		0617089A27EAF20045AA25FA /* NXTPTTApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NXTPTTApp.swift; sourceTree = "<group>"; };
 		09427238BAEB427DD8DAAC7C /* WatchProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchProtocol.swift; sourceTree = "<group>"; };
 		0A620DEC285D829E5852A944 /* NearbyTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NearbyTransport.swift; sourceTree = "<group>"; };
+		0BD40AD0FCF3A21D07D30CB8 /* MessageStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageStore.swift; sourceTree = "<group>"; };
 		0CAE6B4531BEC9AA6608A108 /* Hind-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Hind-Medium.ttf"; sourceTree = "<group>"; };
 		0D0D91D7B31C7569A01D813D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		1204D39E340822B372551829 /* NXTPTT.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NXTPTT.entitlements; sourceTree = "<group>"; };
@@ -202,6 +205,7 @@
 		C2C1D5CDE2BD22B2DE1968CE /* NXTPTTWatch.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NXTPTTWatch.entitlements; sourceTree = "<group>"; };
 		C66904B734B15FAC62F2080B /* Tones.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tones.swift; sourceTree = "<group>"; };
 		CF0F72AD79C914F4229FE377 /* ActivityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityView.swift; sourceTree = "<group>"; };
+		DD796EDF8CA7351A48A0CC23 /* MessagesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessagesView.swift; sourceTree = "<group>"; };
 		DFBE35FE3FBB576142E2C563 /* AudioLevelMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioLevelMeter.swift; sourceTree = "<group>"; };
 		E249A42171F4B53EDD8033DF /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
 		E4D548C686BBCEBBDBC6FA48 /* APNsClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APNsClient.swift; sourceTree = "<group>"; };
@@ -247,6 +251,7 @@
 				5CC9ECA1966F426DE86CB3FD /* App */,
 				89F4993654070CBFD226722C /* Audio */,
 				8F659ABD481D7AD53624FE91 /* Engine */,
+				28BB1FB2CF2DC2B61B3FCFFF /* Messages */,
 				6A7D92673A6BEEDF64113C85 /* Network */,
 				752B5F1341DDA57915A8A39A /* Support */,
 				D28DA42CDAD2ACDA2EF8C84F /* UI */,
@@ -272,6 +277,15 @@
 				AF97595C805441E8B8ACF148 /* NXTPTTNotify.entitlements */,
 			);
 			path = NotificationService;
+			sourceTree = "<group>";
+		};
+		28BB1FB2CF2DC2B61B3FCFFF /* Messages */ = {
+			isa = PBXGroup;
+			children = (
+				0BD40AD0FCF3A21D07D30CB8 /* MessageStore.swift */,
+				DD796EDF8CA7351A48A0CC23 /* MessagesView.swift */,
+			);
+			path = Messages;
 			sourceTree = "<group>";
 		};
 		411BA19601FF0F7BDB496AF8 /* Watch */ = {
@@ -635,6 +649,8 @@
 				7216C9BCE9AEDC32E574DFA9 /* GridBackground.swift in Sources */,
 				B7427C19AAA77A6D303EE2AC /* Keychain.swift in Sources */,
 				6B64282570069D75C03530C2 /* LocalAddresses.swift in Sources */,
+				048E32CF022F8044FFF54245 /* MessageStore.swift in Sources */,
+				A82CBF38FC522E2C09F97FB7 /* MessagesView.swift in Sources */,
 				6090112260B68C097D107408 /* NXTPTTApp.swift in Sources */,
 				D5400801694C95121C6BC662 /* NearbyTransport.swift in Sources */,
 				DB0680E9C743F4A7656940A3 /* OnboardingView.swift in Sources */,
