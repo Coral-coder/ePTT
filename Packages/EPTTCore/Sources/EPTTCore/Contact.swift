@@ -17,6 +17,9 @@ public struct Contact: Identifiable, Equatable, Codable {
     /// When we confirmed this is really them (optical handshake, or safety number compared).
     /// Nil: unverified, e.g. added from a link that could have been swapped in transit.
     public var verifiedAt: Date?
+    /// Their app said (in its last HELLO) that it opens text and picture messages. Nil: not
+    /// heard yet, or an older build.
+    public var receivesMessages: Bool?
 
     public var isVerified: Bool { verifiedAt != nil }
 
@@ -62,10 +65,13 @@ public struct Contact: Identifiable, Equatable, Codable {
     public mutating func apply(hello: Hello) -> Bool {
         guard hello.timestamp > updatedAt else { return false }
         let before = (name, reachability)
+        // Not saying so (an older build) reads the same as never having said.
+        let messagesChanged = (receivesMessages ?? false) != hello.receivesMessages
         if !hello.name.isEmpty { name = hello.name }
         reachability.merge(hello.reachability)
+        if messagesChanged { receivesMessages = hello.receivesMessages }
         updatedAt = hello.timestamp
-        return before != (name, reachability)
+        return before != (name, reachability) || messagesChanged
     }
 
     /// The same contact with the ordering timestamp zeroed: what the extension and the watch

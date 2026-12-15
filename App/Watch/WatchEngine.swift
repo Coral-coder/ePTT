@@ -269,6 +269,8 @@ final class WatchEngine {
     private var lastReceipt: [SenderID: Date] = [:]
     private var keepalive: DispatchSourceTimer?
     private var liveRx: LiveReception?
+    /// Text and picture bursts seen live: left for the iPhone, never answered with a receipt.
+    private var contentBursts: [MessageID] = []
     private static let linkFreshness: TimeInterval = 30
 
     private struct LiveReception {
@@ -411,6 +413,12 @@ final class WatchEngine {
             if hello.wantsReply, let packet = self.hello(for: contact) { transport.send(packet, to: endpoint) }
         case .burstStart(let start):
             links[sender] = (endpoint, Date())
+            // A text or picture message: the iPhone takes those. No receipt from here, so the
+            // sender leaves it in the relay for the phone (PROTOCOL.md §7.1).
+            if start.codec.isContent {
+                contentBursts = Array((contentBursts.filter { $0 != burst } + [burst]).suffix(64))
+                return
+            }
             guard liveRx?.burst != burst else { return }
             if let packet = hello(for: contact, receipt: true) { transport.send(packet, to: endpoint) }
             guard let decoder = VoiceCodecFactory.makeDecoder(codec: start.codec, sampleRate: start.sampleRate,
@@ -437,6 +445,7 @@ final class WatchEngine {
             if !pcm.isEmpty { DispatchQueue.main.async { playback?(pcm) } }
         case .burstEnd:
             links[sender] = (endpoint, Date())
+            guard !contentBursts.contains(burst) else { return }
             if let packet = hello(for: contact, receipt: true) { transport.send(packet, to: endpoint) }
             if liveRx?.burst == burst {
                 liveRx = nil

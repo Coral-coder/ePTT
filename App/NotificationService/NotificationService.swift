@@ -143,6 +143,18 @@ final class NotificationService: UNNotificationServiceExtension {
                 content.sound = nil
                 return
             }
+            // A text or picture message: left in the relay for the app, which opens it, and
+            // announced without what it says (it burns once read; a notification would keep it).
+            if let item = RelayInbox.contentSender(in: payload, with: sync) {
+                let quiet = RelayInbox.loadQuiet().holds(item.sender)
+                content.title = item.channel == item.talker ? item.talker : "\(item.talker) · \(item.channel)"
+                content.subtitle = ""
+                content.body = item.picture ? "Photo" : "Message"
+                content.sound = quiet ? nil : .default
+                content.attachments = []
+                content.threadIdentifier = "messages"
+                return
+            }
             // Nothing to play (key exchange or link upkeep, or a message we can't open): say
             // nothing about a voice message, and make no sound.
             guard let message = RelayInbox.open(payload, with: sync) else {

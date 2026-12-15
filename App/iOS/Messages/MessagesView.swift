@@ -1,0 +1,547 @@
+import SwiftUI
+import PhotosUI
+import EPTTCore
+
+/// iMessage's colours, for the Messages screens.
+enum IM {
+    static let blue = Color(hex: 0x0A84FF)
+    static let gray = Color(hex: 0x26252A)
+    static let secondary = Color(hex: 0x8D8D93)
+    static let separator = Color(hex: 0x38383A)
+    static let field = Color(hex: 0x1C1C1E)
+    static let green = Color(hex: 0x30D158)
+    static let red = Color(hex: 0xFF453A)
+}
+
+/// Home when nobody is talking: every contact and talk group as a conversation, newest first.
+struct MessagesView: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject private var store = MessageStore.shared
+    @State private var path: [ChannelID] = []
+
+    private struct Row: Identifiable {
+        let recent: RecentChannel
+        let last: ChatMessage?
+        let unread: Int
+        let date: Date?
+        var id: ChannelID { recent.channel.id }
+    }
+
+    private var rows: [Row] {
+        model.recent.map { recent in
+            let last = store.last(in: recent.channel.id)
+            let dates = [last?.date, recent.last?.date].compactMap { $0 }
+            return Row(recent: recent, last: last, unread: store.unread(in: recent.channel.id), date: dates.max())
+        }
+        .sorted { a, b in
+            if (a.recent.live != nil) != (b.recent.live != nil) { return a.recent.live != nil }
+            switch (a.date, b.date) {
+            case let (x?, y?): return x > y
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return a.recent.name.localizedCaseInsensitiveCompare(b.recent.name) == .orderedAscending
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            List {
+                if rows.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("No conversations yet")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                        Text("Add someone in Contacts. Then text, send pictures or hold to talk, all from here.")
+                            .font(.subheadline)
+                            .foregroundStyle(IM.secondary)
+                    }
+                    .padding(.vertical, 12)
+                    .listRowBackground(Color.black)
+                }
+                ForEach(rows) { row in
+                    NavigationLink(value: row.id) {
+                        ConversationRow(name: row.recent.name, isGroup: row.recent.channel.kind == .group,
+                                        online: model.isOnline(row.recent.channel), live: row.recent.live,
+                                        preview: preview(row), date: row.date, unread: row.unread)
+                    }
+                    .listRowBackground(Color.black)
+                    .listRowSeparatorTint(IM.separator)
+                    .contextMenu {
+                        if store.last(in: row.id) != nil {
+                            Button("Clear conversation", systemImage: "trash", role: .destructive) { store.clear(row.id) }
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(Color.black)
+            .navigationTitle("Messages")
+            .navigationDestination(for: ChannelID.self) { id in
+                ConversationView(channelID: id)
+            }
+            .clearsTabBar()
+        }
+    }
+
+    private func preview(_ row: Row) -> String {
+        if let live = row.recent.live { return live == "You" ? "Talking…" : "\(live) is talking…" }
+        if let last = row.last {
+            let who = row.recent.channel.kind == .group && !last.outgoing ? "\(last.senderName): " : ""
+            switch last.kind {
+            case .text: return who + (last.text ?? "")
+            case .photo: return who + "Photo"
+            }
+        }
+        if let voice = row.recent.last {
+            return voice.outgoing ? "You talked" : "Voice message"
+        }
+        return "Hold to talk, or send a message"
+    }
+}
+
+/// One conversation in the list, laid out like iMessage.
+struct ConversationRow: View {
+    let name: String
+    let isGroup: Bool
+    let online: Bool
+    let live: String?
+    let preview: String
+    let date: Date?
+    let unread: Int
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(unread > 0 ? IM.blue : .clear)
+                .frame(width: 10, height: 10)
+            Avatar(name: name, isGroup: isGroup, online: online, size: 46)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(name.isEmpty ? "Unnamed" : name)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    if let date {
+                        Text(Self.stamp(date))
+                            .font(.subheadline)
+                            .foregroundStyle(IM.secondary)
+                    }
+                }
+                Text(preview)
+                    .font(.subheadline)
+                    .foregroundStyle(live != nil ? IM.green : IM.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(unread > 0 ? "\(unread) unread" : "")
+    }
+
+    /// "9:41", "Yesterday", "Tuesday" or "12/3/26", as iMessage does.
+    static func stamp(_ date: Date) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return date.formatted(date: .omitted, time: .shortened) }
+        if calendar.isDateInYesterday(date) { return "Yesterday" }
+        if let days = calendar.dateComponents([.day], from: date, to: Date()).day, days < 7 {
+            return date.formatted(.dateTime.weekday(.wide))
+        }
+        return date.formatted(date: .numeric, time: .omitted)
+    }
+}
+
+struct Avatar: View {
+    let name: String
+    let isGroup: Bool
+    let online: Bool
+    let size: CGFloat
+
+    private var initials: String {
+        let parts = name.split(separator: " ").prefix(2)
+        let letters = parts.compactMap { $0.first.map(String.init) }.joined()
+        return letters.isEmpty ? "?" : letters.uppercased()
+    }
+
+    var body: some View {
+        ZStack {
+            Circle().fill(LinearGradient(colors: [Color(hex: 0xA5A9B4), Color(hex: 0x858994)],
+                                         startPoint: .top, endPoint: .bottom))
+            if isGroup {
+                Image(systemName: "person.2.fill")
+                    .font(.system(size: size * 0.38, weight: .medium))
+                    .foregroundStyle(.white)
+            } else {
+                Text(initials)
+                    .font(.system(size: size * 0.4, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay(alignment: .bottomTrailing) {
+            if online {
+                Circle().fill(IM.green)
+                    .frame(width: size * 0.28, height: size * 0.28)
+                    .overlay(Circle().strokeBorder(Color.black, lineWidth: 2))
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - A conversation
+
+struct ConversationView: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject private var store = MessageStore.shared
+    let channelID: ChannelID
+
+    @State private var draft = ""
+    @State private var pick: PhotosPickerItem?
+    @State private var preparing = false
+    @State private var talking = false
+    @State private var viewing: ChatMessage?
+    @FocusState private var typing: Bool
+
+    private var channel: Channel? { model.snapshot.channels.first { $0.id == channelID } }
+    private var name: String { channel.map { model.displayName(of: $0) } ?? "Conversation" }
+    private var thread: [ChatMessage] { store.messages(in: channelID) }
+
+    private enum Live: Equatable { case none, talking, hearing(String) }
+    private var live: Live {
+        switch model.snapshot.talk {
+        case .transmitting(let id) where id == channelID: return .talking
+        case .receiving(let id, let talker) where id == channelID: return .hearing(AppModel.talkerName(talker))
+        default: return .none
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        Text("Messages burn once read. Long-press one to keep it.")
+                            .font(.caption)
+                            .foregroundStyle(IM.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.vertical, 12)
+                        ForEach(Array(thread.enumerated()), id: \.element.id) { index, message in
+                            let previous = index > 0 ? thread[index - 1] : nil
+                            if previous.map({ message.date.timeIntervalSince($0.date) > 3600 }) ?? true {
+                                Text(message.date.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(IM.secondary)
+                                    .padding(.top, 10)
+                                    .padding(.bottom, 2)
+                            }
+                            MessageBubble(message: message,
+                                          showName: channel?.kind == .group && !message.outgoing
+                                            && previous?.senderName != message.senderName,
+                                          showStatus: message.outgoing && (message.failed || message.sending
+                                            || message.id == thread.last(where: { $0.outgoing })?.id),
+                                          onOpen: { viewing = message },
+                                          onResend: { resend(message) })
+                                .id(message.id)
+                                .onAppear {
+                                    if UIApplication.shared.applicationState == .active { store.markRead(message.id) }
+                                }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onAppear { scrollToEnd(proxy, animated: false) }
+                .onChange(of: thread.count) { scrollToEnd(proxy, animated: true) }
+            }
+            liveBar
+            composer
+        }
+        .background(Color.black)
+        .navigationTitle(name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: 1) {
+                    Text(name).font(.headline).foregroundStyle(.white).lineLimit(1)
+                    if let channel {
+                        Text(model.isOnline(channel) ? "Online" : model.connectionStatus(channel))
+                            .font(.caption2)
+                            .foregroundStyle(model.isOnline(channel) ? IM.green : IM.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+        }
+        .onAppear { store.openConversation = channelID }
+        .onDisappear {
+            if store.openConversation == channelID { store.openConversation = nil }
+            store.burnRead(in: channelID)
+        }
+        .onChange(of: pick) { _, item in
+            guard let item else { return }
+            pick = nil
+            sendPhoto(item)
+        }
+        .fullScreenCover(item: $viewing) { message in
+            PhotoViewer(image: store.image(message)) { viewing = nil }
+        }
+    }
+
+    @ViewBuilder private var liveBar: some View {
+        switch live {
+        case .none:
+            EmptyView()
+        case .talking:
+            Label("Talking… release to send", systemImage: "mic.fill")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(IM.red)
+        case .hearing(let who):
+            Label("\(who) is talking", systemImage: "speaker.wave.2.fill")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.black)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(IM.green)
+        }
+    }
+
+    private var composer: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            PhotosPicker(selection: $pick, matching: .images) {
+                Image(systemName: preparing ? "hourglass" : "photo.on.rectangle")
+                    .font(.system(size: 20, weight: .regular))
+                    .foregroundStyle(IM.secondary)
+                    .frame(width: 36, height: 36)
+            }
+            .disabled(preparing)
+            .accessibilityLabel("Send a photo")
+
+            HStack(alignment: .bottom, spacing: 4) {
+                TextField("Message", text: $draft, axis: .vertical)
+                    .lineLimit(1...6)
+                    .focused($typing)
+                    .foregroundStyle(.white)
+                    .padding(.vertical, 8)
+                    .padding(.leading, 12)
+                if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button(action: sendText) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(IM.blue)
+                    }
+                    .padding(.trailing, 3)
+                    .padding(.bottom, 3)
+                    .accessibilityLabel("Send")
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 19, style: .continuous).fill(IM.field))
+            .overlay(RoundedRectangle(cornerRadius: 19, style: .continuous).strokeBorder(IM.separator, lineWidth: 1))
+
+            talkButton
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+        .background(Color.black)
+    }
+
+    /// The walkie-talkie: hold to talk to this conversation, release to send.
+    private var talkButton: some View {
+        ZStack {
+            Circle()
+                .fill(talking ? IM.red : IM.blue)
+                .shadow(color: (talking ? IM.red : IM.blue).opacity(0.6), radius: talking ? 10 : 0)
+            Image(systemName: talking ? "mic.fill" : "antenna.radiowaves.left.and.right")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: 38, height: 38)
+        .scaleEffect(talking ? 1.15 : 1)
+        .animation(.easeOut(duration: 0.12), value: talking)
+        .contentShape(Circle())
+        .modifier(HoldToTalk(onPress: {
+            talking = true
+            UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+            model.engine.pressTalk(on: channelID)
+        }, onRelease: { _ in
+            talking = false
+            model.engine.releaseTalk()
+        }))
+        .accessibilityElement()
+        .accessibilityLabel("Push to talk")
+        .accessibilityHint("Hold to talk to \(name), release to send")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard let last = thread.last?.id else { return }
+        if animated {
+            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last, anchor: .bottom) }
+        } else {
+            proxy.scrollTo(last, anchor: .bottom)
+        }
+    }
+
+    private func sendText() {
+        let text = draft
+        draft = ""
+        store.sendText(text, to: channelID, engine: model.engine)
+    }
+
+    private func resend(_ message: ChatMessage) {
+        switch message.kind {
+        case .text:
+            guard let text = message.text else { return }
+            store.delete(message.id)
+            store.sendText(text, to: channelID, engine: model.engine)
+        case .photo:
+            guard let url = store.photoURL(message), let data = try? Data(contentsOf: url) else { return }
+            store.delete(message.id)
+            store.sendPhoto(jpeg: data, to: channelID, engine: model.engine)
+        }
+    }
+
+    private func sendPhoto(_ item: PhotosPickerItem) {
+        preparing = true
+        Task {
+            let original = try? await item.loadTransferable(type: Data.self)
+            let jpeg = await Task.detached(priority: .userInitiated) { original.flatMap(PhotoPrep.jpeg(from:)) }.value
+            store.sendPhoto(jpeg: jpeg, to: channelID, engine: model.engine)
+            preparing = false
+        }
+    }
+}
+
+/// A text or picture, as iMessage draws it.
+struct MessageBubble: View {
+    @ObservedObject private var store = MessageStore.shared
+    let message: ChatMessage
+    let showName: Bool
+    let showStatus: Bool
+    let onOpen: () -> Void
+    let onResend: () -> Void
+
+    var body: some View {
+        VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 2) {
+            if showName {
+                Text(message.senderName)
+                    .font(.caption2)
+                    .foregroundStyle(IM.secondary)
+                    .padding(.leading, 12)
+                    .padding(.top, 4)
+            }
+            HStack(alignment: .bottom, spacing: 6) {
+                if message.outgoing { Spacer(minLength: 48) }
+                if message.outgoing && message.failed {
+                    Button(action: onResend) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 20))
+                            .foregroundStyle(IM.red)
+                    }
+                    .accessibilityLabel("Not delivered. Send again")
+                }
+                content
+                    .contextMenu {
+                        Button(message.kept ? "Don't keep" : "Keep", systemImage: message.kept ? "bookmark.slash" : "bookmark") {
+                            store.toggleKeep(message.id)
+                        }
+                        if message.kind == .text, let text = message.text {
+                            Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = text }
+                        }
+                        if message.outgoing && message.failed {
+                            Button("Send again", systemImage: "arrow.clockwise") { onResend() }
+                        }
+                        Button("Delete", systemImage: "trash", role: .destructive) { store.delete(message.id) }
+                    }
+                if !message.outgoing { Spacer(minLength: 48) }
+            }
+            if message.kept || showStatus {
+                HStack(spacing: 4) {
+                    if message.kept {
+                        Image(systemName: "bookmark.fill").font(.system(size: 9))
+                        Text("Kept")
+                    }
+                    if showStatus, let line = statusLine {
+                        if message.kept { Text("·") }
+                        Text(line)
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(message.failed ? IM.red : IM.secondary)
+                .multilineTextAlignment(message.outgoing ? .trailing : .leading)
+                .padding(.horizontal, 6)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: message.outgoing ? .trailing : .leading)
+    }
+
+    private var statusLine: String? {
+        if message.sending { return "Sending…" }
+        return message.status
+    }
+
+    @ViewBuilder private var content: some View {
+        switch message.kind {
+        case .text:
+            Text(message.text ?? "")
+                .font(.body)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(message.outgoing ? (message.failed ? IM.gray : IM.blue) : IM.gray))
+                .textSelection(.enabled)
+        case .photo:
+            if let image = store.image(message) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 240, maxHeight: 320)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .opacity(message.sending ? 0.6 : 1)
+                    .onTapGesture(perform: onOpen)
+                    .accessibilityLabel("Photo")
+                    .accessibilityAddTraits(.isButton)
+            } else {
+                Label("Photo unavailable", systemImage: "photo")
+                    .font(.footnote)
+                    .foregroundStyle(IM.secondary)
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(IM.gray))
+            }
+        }
+    }
+}
+
+/// A picture full screen; tap to close.
+struct PhotoViewer: View {
+    let image: UIImage?
+    let close: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let image {
+                Image(uiImage: image).resizable().scaledToFit()
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            Button(action: close) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 30))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.white)
+            }
+            .padding()
+            .accessibilityLabel("Close")
+        }
+        .onTapGesture(perform: close)
+    }
+}
