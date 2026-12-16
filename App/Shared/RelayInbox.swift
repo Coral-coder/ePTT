@@ -501,7 +501,7 @@ enum RelayInbox {
     /// what it says. The app opens it from the relay, and it burns once read. Nil if the payload
     /// isn't one for us.
     static func contentSender(in payload: Data, with sync: WatchSync)
-        -> (talker: String, channel: String, picture: Bool, sender: SenderID)? {
+        -> (talker: String, channel: String, picture: Bool, sender: SenderID, burst: String, channelID: String)? {
         guard let local = try? LocalIdentity(signingSeed: sync.signingSeed, keyAgreementSeed: sync.keyAgreementSeed),
               let packets = try? Relay.decode(payload) else { return nil }
         var processor = PacketProcessor(local: local, agreement: sync.keyAgreement(local))
@@ -512,7 +512,8 @@ enum RelayInbox {
             let sender = inbound.header.senderID
             guard !sync.isBlocked(sender) else { return nil }
             let talker = sync.contacts.first { $0.senderID == sender }?.name ?? "NXTPTT"
-            return (talker, inbound.channel.kind == .group ? inbound.channel.name : talker, start.codec == .jpeg, sender)
+            return (talker, inbound.channel.kind == .group ? inbound.channel.name : talker, start.codec == .jpeg, sender,
+                    inbound.header.messageID.description, inbound.channel.id.description)
         }
         return nil
     }
@@ -704,6 +705,27 @@ enum RelayInbox {
     // MARK: - One-time keys used here (the app deletes them)
 
     private static var usedKeysURL: URL? { container?.appendingPathComponent("used-one-time-keys.json") }
+
+    // MARK: - Texts and pictures already announced
+
+    private static var announcedURL: URL? { container?.appendingPathComponent("announced-messages.json") }
+
+    /// The extension showed a notification for this text or picture (burst ID, hex), so the app
+    /// doesn't show a second one when it opens the relay copy.
+    static func noteAnnounced(_ burst: String) {
+        guard let url = announcedURL else { return }
+        var ids = (try? JSONDecoder().decode([String].self, from: Data(contentsOf: url))) ?? []
+        guard !ids.contains(burst) else { return }
+        ids.append(burst)
+        if let data = try? JSONEncoder().encode(Array(ids.suffix(200))) { try? data.write(to: url, options: .atomic) }
+        excludeFromBackup(url)
+    }
+
+    static func wasAnnounced(_ burst: String) -> Bool {
+        guard let url = announcedURL, let data = try? Data(contentsOf: url),
+              let ids = try? JSONDecoder().decode([String].self, from: data) else { return false }
+        return ids.contains(burst)
+    }
 
     /// A one-time prekey opened a message here; the app deletes its private half on its next run.
     static func noteOneTimeKeyUsed(_ id: UInt32) {

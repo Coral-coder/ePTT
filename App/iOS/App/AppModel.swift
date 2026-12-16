@@ -248,6 +248,20 @@ final class AppModel: ObservableObject {
         return contact.name
     }
 
+    /// "Private · on the grid", "Talk group · 3 of 5 on the grid" and the like, under a channel's name.
+    func channelSubtitle(_ channel: Channel) -> String {
+        let online = channel.members.filter { snapshot.onlinePeers.contains($0) }.count
+        if channel.kind == .group {
+            let quiet = channel.members.filter { snapshot.peerQuiet[$0] == false }.count
+            return "Talk group · \(online + 1) of \(channel.members.count + 1) on the grid"
+                + (quiet > 0 ? " · \(quiet) on Do Not Disturb" : "")
+        }
+        if let peer = channel.members.first, let breaksThrough = snapshot.peerQuiet[peer] {
+            return breaksThrough ? "Do Not Disturb · you break through" : "Do Not Disturb · your messages are held"
+        }
+        return online > 0 ? "Private · on the grid" : "Private · wakes by push"
+    }
+
     func isOnline(_ channel: Channel) -> Bool {
         channel.members.contains { snapshot.onlinePeers.contains($0) }
     }

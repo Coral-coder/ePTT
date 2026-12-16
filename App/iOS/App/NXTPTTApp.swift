@@ -74,6 +74,22 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         let userInfo = notification.request.content.userInfo
+        // A text or picture (ours, or the extension's for a relay copy): pop up with its sound,
+        // unless its conversation is on screen. The app opens the relay copy either way.
+        if let channel = userInfo["eptt.messages"] as? String {
+            if CloudRelay.isRelayNotification(userInfo) {
+                AppModel.shared.engine.noteRelayAlert()
+                if let record = CloudRelay.recordName(inNotification: userInfo) {
+                    AppModel.shared.engine.claimRelayed(record: record)
+                } else {
+                    AppModel.shared.engine.fetchRelay(force: true)
+                }
+            }
+            Task { @MainActor in
+                completionHandler(MessageStore.shared.shouldPresent(channel: channel) ? [.banner, .sound, .list] : [])
+            }
+            return
+        }
         if CloudRelay.isRelayNotification(userInfo) {
             AppModel.shared.engine.noteRelayAlert()
             // The extension may already have turned it into a sound; on screen, play it live instead.
@@ -95,7 +111,12 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let content = response.notification.request.content
-        if content.threadIdentifier == "messages" || content.userInfo["eptt.messages"] != nil {
+        if let channel = content.userInfo["eptt.messages"] as? String {
+            Task { @MainActor in
+                AppModel.shared.tab = .messages
+                MessageStore.shared.openRequest = channel
+            }
+        } else if content.threadIdentifier == "messages" {
             Task { @MainActor in AppModel.shared.tab = .messages }
         }
         // Tapping a voice message plays it in full (a notification sound stops at 30 s).
