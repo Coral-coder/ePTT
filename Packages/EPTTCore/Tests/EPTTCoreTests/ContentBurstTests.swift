@@ -83,6 +83,32 @@ final class ContentBurstTests: XCTestCase {
         XCTAssertFalse(VoiceCodecID.pcm16.isContent)
     }
 
+    /// The delete timer and the keep flag ride in the signed start's sample_rate.
+    func testOptionsAreSignedAndRoundTrip() throws {
+        let channel = try Channel.direct(local: alice, peer: bob.publicIdentity, name: "Bob")
+        let week = ContentOptions(lifetime: 604_800, keepable: true)
+        XCTAssertEqual(ContentOptions(rawValue: week.rawValue), week)
+        XCTAssertEqual(ContentOptions(rawValue: 0), ContentOptions())
+        XCTAssertEqual(ContentOptions(lifetime: .max).lifetime, ContentOptions.maxLifetime)
+        let burst = MessageID.random()
+        let start = try BurstStart.signed(by: alice, channelID: channel.id, burstID: burst, timestamp: 1,
+                                          ephemeralPublicKey: Data(count: 32), envelopes: [Data(count: 80)],
+                                          codec: .text, sampleRate: week.rawValue, frameMilliseconds: 0)
+        let decoded = try BurstStart(decoding: start.encoded)
+        XCTAssertEqual(ContentOptions(rawValue: decoded.sampleRate), week)
+        var forged = decoded
+        forged.sampleRate = ContentOptions(lifetime: 604_800, keepable: false).rawValue
+        XCTAssertFalse(forged.verify(sender: alice.publicIdentity, channelID: channel.id, burstID: burst),
+                       "nobody else can turn the keep flag or the timer")
+    }
+
+    func testPurgeCommandIsContent() throws {
+        XCTAssertTrue(VoiceCodecID.control.isContent)
+        let chunks = try XCTUnwrap(ContentBurst.chunks(Data([ContentOptions.purgeCommand]), codec: .control))
+        XCTAssertEqual(chunks.count, 1)
+        XCTAssertNil(ContentBurst.chunks(Data(count: ContentBurst.maxControlBytes + 1), codec: .control))
+    }
+
     func testHelloSaysItReceivesMessages() throws {
         let hello = Hello(name: "Bob", timestamp: 5, reachability: .init(),
                           flags: Hello.sendsReceipts | Hello.receivesMessages)

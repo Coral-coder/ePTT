@@ -215,6 +215,11 @@ struct ConversationView: View {
     @State private var talking = false
     @State private var width: CGFloat = 390
     @State private var viewing: ChatMessage?
+    /// The next message may be kept by whoever gets it (per message, off after each send).
+    @State private var keepNext = false
+    /// A picked photo, made ready to send, waiting for Send.
+    @State private var pending: (jpeg: Data?, preview: UIImage?)?
+    @State private var showingSettings = false
     @FocusState private var typing: Bool
     @Environment(\.dismiss) private var dismiss
 
@@ -236,7 +241,7 @@ struct ConversationView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 4) {
-                        Text("Messages burn once read. Long-press one to keep it.")
+                        Text(BurnTimer.banner(store.timer(for: channelID)))
                             .font(.caption)
                             .foregroundStyle(IM.secondary)
                             .multilineTextAlignment(.center)
@@ -285,7 +290,11 @@ struct ConversationView: View {
         .onChange(of: pick) { _, item in
             guard let item else { return }
             pick = nil
-            sendPhoto(item)
+            preparePhoto(item)
+        }
+        .sheet(isPresented: $showingSettings) {
+            ConversationSettings(channelID: channelID, name: name, isGroup: channel?.kind == .group)
+                .presentationDetents([.medium, .large])
         }
         .fullScreenCover(item: $viewing) { message in
             PhotoViewer(image: store.image(message)) { viewing = nil }
@@ -313,33 +322,74 @@ struct ConversationView: View {
         }
     }
 
+    private var canSend: Bool {
+        pending != nil || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 8) {
+        HStack(alignment: .bottom, spacing: 6) {
             PhotosPicker(selection: $pick, matching: .images) {
                 Image(systemName: preparing ? "hourglass" : "photo.on.rectangle")
                     .font(.system(size: 20, weight: .regular))
                     .foregroundStyle(IM.secondary)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 36)
             }
             .disabled(preparing)
-            .accessibilityLabel("Send a photo")
+            .accessibilityLabel("Add a photo")
 
-            HStack(alignment: .bottom, spacing: 4) {
-                TextField("Message", text: $draft, axis: .vertical)
-                    .lineLimit(1...6)
-                    .focused($typing)
-                    .foregroundStyle(.white)
-                    .padding(.vertical, 8)
-                    .padding(.leading, 12)
-                if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button(action: sendText) {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 28))
-                            .foregroundStyle(IM.blue)
+            Button { keepNext.toggle() } label: {
+                Image(systemName: keepNext ? "bookmark.fill" : "bookmark")
+                    .font(.system(size: 19, weight: .regular))
+                    .foregroundStyle(keepNext ? IM.blue : IM.secondary)
+                    .frame(width: 30, height: 36)
+            }
+            .accessibilityLabel("Let them keep this message")
+            .accessibilityValue(keepNext ? "On" : "Off")
+
+            VStack(alignment: .leading, spacing: 6) {
+                if let pending {
+                    ZStack(alignment: .topTrailing) {
+                        if let preview = pending.preview {
+                            Image(uiImage: preview)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 96, height: 96)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        } else {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(IM.gray)
+                                .frame(width: 96, height: 96)
+                                .overlay(Text("Can't read it").font(.caption2).foregroundStyle(IM.secondary))
+                        }
+                        Button { self.pending = nil } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 22))
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, .black.opacity(0.7))
+                        }
+                        .padding(4)
+                        .accessibilityLabel("Remove the photo")
                     }
-                    .padding(.trailing, 3)
-                    .padding(.bottom, 3)
-                    .accessibilityLabel("Send")
+                    .padding(.top, 8)
+                    .padding(.leading, 8)
+                }
+                HStack(alignment: .bottom, spacing: 4) {
+                    TextField(keepNext ? "Message · can be kept" : "Message", text: $draft, axis: .vertical)
+                        .lineLimit(1...6)
+                        .focused($typing)
+                        .foregroundStyle(.white)
+                        .padding(.vertical, 8)
+                        .padding(.leading, 12)
+                    if canSend {
+                        Button(action: send) {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 28))
+                                .foregroundStyle(IM.blue)
+                        }
+                        .padding(.trailing, 3)
+                        .padding(.bottom, 3)
+                        .accessibilityLabel("Send")
+                    }
                 }
             }
             .background(RoundedRectangle(cornerRadius: 19, style: .continuous).fill(IM.field))
@@ -363,7 +413,7 @@ struct ConversationView: View {
             }
             .accessibilityLabel("Back")
 
-            if let channel {
+            if let channel, width >= 360 {
                 Avatar(name: name, isGroup: channel.kind == .group, online: model.isOnline(channel), size: 40)
             }
 
@@ -383,6 +433,16 @@ struct ConversationView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
+
+            Button { showingSettings = true } label: {
+                Image(systemName: store.timer(for: channelID) == 0 ? "gearshape" : "timer")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(IM.blue)
+                    .frame(width: 36, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Conversation settings")
+            .accessibilityValue("Delete: \(BurnTimer.label(store.timer(for: channelID)))")
 
             talkOrb
         }
@@ -440,10 +500,17 @@ struct ConversationView: View {
         }
     }
 
-    private func sendText() {
+    /// The waiting photo, then the text, each with the keep choice; then keep goes off again.
+    private func send() {
+        let keep = keepNext
+        if let pending {
+            store.sendPhoto(jpeg: pending.jpeg, to: channelID, keepable: keep, engine: model.engine)
+            self.pending = nil
+        }
         let text = draft
         draft = ""
-        store.sendText(text, to: channelID, engine: model.engine)
+        store.sendText(text, to: channelID, keepable: keep, engine: model.engine)
+        keepNext = false
     }
 
     private func resend(_ message: ChatMessage) {
@@ -451,20 +518,21 @@ struct ConversationView: View {
         case .text:
             guard let text = message.text else { return }
             store.delete(message.id)
-            store.sendText(text, to: channelID, engine: model.engine)
+            store.sendText(text, to: channelID, keepable: message.canKeep, engine: model.engine)
         case .photo:
             guard let url = store.photoURL(message), let data = try? Data(contentsOf: url) else { return }
             store.delete(message.id)
-            store.sendPhoto(jpeg: data, to: channelID, engine: model.engine)
+            store.sendPhoto(jpeg: data, to: channelID, keepable: message.canKeep, engine: model.engine)
         }
     }
 
-    private func sendPhoto(_ item: PhotosPickerItem) {
+    /// Readies a picked photo and leaves it in the message box: nothing goes until Send.
+    private func preparePhoto(_ item: PhotosPickerItem) {
         preparing = true
         Task {
             let original = try? await item.loadTransferable(type: Data.self)
             let jpeg = await Task.detached(priority: .userInitiated) { original.flatMap(PhotoPrep.jpeg(from:)) }.value
-            store.sendPhoto(jpeg: jpeg, to: channelID, engine: model.engine)
+            pending = (jpeg, jpeg.flatMap(UIImage.init(data:)))
             preparing = false
         }
     }
@@ -500,8 +568,10 @@ struct MessageBubble: View {
                 }
                 content
                     .contextMenu {
-                        Button(message.kept ? "Don't keep" : "Keep", systemImage: message.kept ? "bookmark.slash" : "bookmark") {
-                            store.toggleKeep(message.id)
+                        if message.canKeep || message.kept {
+                            Button(message.kept ? "Don't keep" : "Keep", systemImage: message.kept ? "bookmark.slash" : "bookmark") {
+                                store.toggleKeep(message.id)
+                            }
                         }
                         if message.kind == .text, let text = message.text {
                             Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = text }
@@ -568,6 +638,143 @@ struct MessageBubble: View {
                     .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(IM.gray))
             }
         }
+    }
+}
+
+/// A conversation's settings: how long messages last, and burn everything.
+struct ConversationSettings: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject private var store = MessageStore.shared
+    @Environment(\.dismiss) private var dismiss
+    let channelID: ChannelID
+    let name: String
+    let isGroup: Bool
+    @State private var confirming = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(BurnTimer.presets, id: \.self) { seconds in
+                        Button {
+                            store.setTimer(seconds, for: channelID)
+                        } label: {
+                            HStack {
+                                Text(BurnTimer.label(seconds)).foregroundStyle(.white)
+                                Spacer()
+                                if store.timer(for: channelID) == seconds {
+                                    Image(systemName: "checkmark").foregroundStyle(IM.blue)
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Delete messages after reading")
+                } footer: {
+                    Text("For what you send in this conversation, on both phones.")
+                }
+                Section {
+                    Button(role: .destructive) { confirming = true } label: {
+                        Label("Burn everything", systemImage: "flame.fill")
+                    }
+                } footer: {
+                    Text(isGroup ? "Deletes this conversation here, and what you sent on everyone's phone."
+                                 : "Deletes this conversation here and on their phone, kept messages too.")
+                }
+            }
+            .navigationTitle(name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .sheet(isPresented: $confirming) {
+                PurgeConfirm(question: isGroup ? "Are you sure you want to purge your message history with this group?"
+                                               : "Are you sure you want to purge your message history with this user?") {
+                    store.purge(channelID, engine: model.engine)
+                    confirming = false
+                    dismiss()
+                }
+                .presentationDetents([.height(260)])
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+/// "Are you sure?", then a swipe to confirm.
+struct PurgeConfirm: View {
+    @Environment(\.dismiss) private var dismiss
+    let question: String
+    let onConfirm: () -> Void
+
+    var body: some View {
+        VStack(spacing: 22) {
+            Text(question)
+                .font(.headline)
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+            SwipeToConfirm(label: "Swipe to purge", onConfirm: onConfirm)
+                .padding(.horizontal, 24)
+            Button("Cancel") { dismiss() }
+                .foregroundStyle(IM.blue)
+        }
+        .padding(.top, 28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color.black)
+        .preferredColorScheme(.dark)
+    }
+}
+
+/// A knob dragged all the way to the right confirms; let go early and it springs back.
+struct SwipeToConfirm: View {
+    let label: String
+    let onConfirm: () -> Void
+    @State private var offset: CGFloat = 0
+    @State private var done = false
+    private let knob: CGFloat = 52
+
+    var body: some View {
+        GeometryReader { geo in
+            let travel = max(1, geo.size.width - knob - 8)
+            ZStack(alignment: .leading) {
+                Capsule().fill(IM.red.opacity(0.25))
+                Capsule().fill(IM.red).frame(width: offset + knob + 8)
+                Text(label)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white.opacity(1 - Double(offset / travel)))
+                    .frame(maxWidth: .infinity)
+                Circle()
+                    .fill(.white)
+                    .frame(width: knob, height: knob)
+                    .overlay(Image(systemName: "flame.fill").foregroundStyle(IM.red))
+                    .padding(4)
+                    .offset(x: offset)
+                    .gesture(
+                        DragGesture()
+                            .onChanged { value in
+                                guard !done else { return }
+                                offset = min(max(0, value.translation.width), travel)
+                            }
+                            .onEnded { _ in
+                                guard !done else { return }
+                                if offset >= travel * 0.95 {
+                                    done = true
+                                    offset = travel
+                                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                                    onConfirm()
+                                } else {
+                                    withAnimation(.spring(response: 0.3)) { offset = 0 }
+                                }
+                            }
+                    )
+            }
+        }
+        .frame(height: knob + 8)
+        .accessibilityElement()
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { onConfirm() }
     }
 }
 

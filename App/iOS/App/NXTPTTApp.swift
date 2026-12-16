@@ -25,6 +25,8 @@ struct NXTPTTApp: App {
             if phase == .background { AppModel.shared.engine.goingToBackground() }
             // Burn after reading: what was read goes as soon as the app leaves the screen.
             if phase == .background { MessageStore.shared.burnRead(in: nil) }
+            // Timers don't run while iOS has the app suspended: catch up now.
+            if phase == .active { MessageStore.shared.expire() }
         }
     }
 }

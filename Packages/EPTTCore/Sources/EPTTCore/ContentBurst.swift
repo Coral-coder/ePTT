@@ -11,11 +11,14 @@ public enum ContentBurst {
     public static let maxTextBytes = 4_096
     /// Pictures are recompressed to fit this before sending (about 460 packets).
     public static let maxImageBytes = 400_000
+    /// A command is one byte; a little room for later ones.
+    public static let maxControlBytes = 64
 
     public static func maxBytes(for codec: VoiceCodecID) -> Int {
         switch codec {
         case .text: return maxTextBytes
         case .jpeg: return maxImageBytes
+        case .control: return maxControlBytes
         case .opus, .pcm16: return 0
         }
     }

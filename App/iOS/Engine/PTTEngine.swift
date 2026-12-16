@@ -337,6 +337,7 @@ final class PTTEngine {
         let channel: Channel
         let sender: SenderID
         let codec: VoiceCodecID
+        let options: ContentOptions
         var assembly: ContentAssembly
         let route: Route
         let startedAt = Date()
@@ -5087,6 +5088,10 @@ struct ReceivedContent {
     let title: String
     /// The sender is held by Do Not Disturb: announce it without a sound.
     let quiet: Bool
+    /// The sender's delete timer and keep flag.
+    let options: ContentOptions
+    /// It came on a talk group.
+    let group: Bool
 }
 
 extension PTTEngine {
@@ -5101,8 +5106,9 @@ extension PTTEngine {
 
     /// Sends a text (UTF-8) or a picture (JPEG) to everyone on a channel. `id` names it in the
     /// `.sent` event that says how it went.
-    func sendContent(_ data: Data, codec: VoiceCodecID, on channelID: ChannelID, id: UUID) {
-        queue.async { [self] in startContent(data, codec: codec, on: channelID, id: id) }
+    func sendContent(_ data: Data, codec: VoiceCodecID, on channelID: ChannelID, id: UUID,
+                     options: ContentOptions = .init()) {
+        queue.async { [self] in startContent(data, codec: codec, on: channelID, id: id, options: options) }
     }
 
     fileprivate func reportContent(_ id: UUID, _ legs: [TransferRecord.Leg]) {
@@ -5118,7 +5124,8 @@ extension PTTEngine {
                     + "the next time you're both online)")
     }
 
-    fileprivate func startContent(_ data: Data, codec: VoiceCodecID, on channelID: ChannelID, id: UUID) {
+    fileprivate func startContent(_ data: Data, codec: VoiceCodecID, on channelID: ChannelID, id: UUID,
+                                  options: ContentOptions) {
         guard var channel = self.channel(channelID) else {
             reportContent(id, [.init(peer: "", route: .failed, reason: "that conversation no longer exists")])
             return
@@ -5157,7 +5164,7 @@ extension PTTEngine {
             let burst = MessageID.random()
             let outgoing = try OutgoingBurst(identity: identity, channelID: channel.id, burstID: burst,
                                              timestamp: currentTimestamp(), targets: targets, codec: codec,
-                                             sampleRate: 0, frameMilliseconds: 0)
+                                             sampleRate: options.rawValue, frameMilliseconds: 0)
             let group = channel.kind == .group
             var packets = [try builder.seal(.burstStart, plaintext: outgoing.start.encoded, keys: channel.keys,
                                             messageID: burst)]
@@ -5356,6 +5363,7 @@ extension PTTEngine {
             }
             if contentRx[burst] == nil {
                 contentRx[burst] = ContentReception(channel: inbound.channel, sender: sender, codec: start.codec,
+                                                    options: ContentOptions(rawValue: start.sampleRate),
                                                     assembly: ContentAssembly(codec: start.codec),
                                                     route: relayed ? .relay : PTTEngine.route(for: endpoint))
             }
@@ -5410,7 +5418,8 @@ extension PTTEngine {
         let title = r.channel.kind == .group ? "\(contact.name) · \(displayName(of: r.channel))" : contact.name
         let item = ReceivedContent(burst: burst.description, channelID: r.channel.id, from: contact.id,
                                    fromName: contact.name, codec: r.codec, data: data, date: Date(), route: r.route,
-                                   title: title, quiet: holds(r.sender))
+                                   title: title, quiet: holds(r.sender), options: r.options,
+                                   group: r.channel.kind == .group)
         // The message store announces it (pop-up and sound) unless its conversation is on screen.
         DispatchQueue.main.async { [weak self] in self?.onContent?(.received(item)) }
     }
