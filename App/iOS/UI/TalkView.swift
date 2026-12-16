@@ -574,16 +574,7 @@ struct ChannelCapsule: View {
         guard let channel = model.selectedChannel else {
             return model.snapshot.channels.isEmpty ? "Pair with someone to get started" : "Tap to pick one"
         }
-        let online = channel.members.filter { model.snapshot.onlinePeers.contains($0) }.count
-        if channel.kind == .group {
-            let quiet = channel.members.filter { model.snapshot.peerQuiet[$0] == false }.count
-            return "Talk group · \(online + 1) of \(channel.members.count + 1) on the grid"
-                + (quiet > 0 ? " · \(quiet) on Do Not Disturb" : "")
-        }
-        if let peer = channel.members.first, let breaksThrough = model.snapshot.peerQuiet[peer] {
-            return breaksThrough ? "Do Not Disturb · you break through" : "Do Not Disturb · your messages are held"
-        }
-        return online > 0 ? "Private · on the grid" : "Private · wakes by push"
+        return model.channelSubtitle(channel)
     }
 }
 

@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import UserNotifications
 import EPTTCore
 
 /// One text or picture in a conversation.
@@ -40,6 +41,8 @@ final class MessageStore: ObservableObject {
     @Published private(set) var messages: [ChatMessage] = []
     /// The conversation on screen, if any: what arrives there is read at once.
     @Published var openConversation: ChannelID?
+    /// A tapped notification's conversation (channel ID, hex), for the Messages screen to open.
+    @Published var openRequest: String?
 
     /// Burst IDs of messages that arrived in the last day: the relay copy of one that came
     /// straight through is not shown twice.
@@ -179,9 +182,30 @@ final class MessageStore: ObservableObject {
         case .opus, .pcm16:
             return
         }
-        // Arriving in the conversation on screen: it is read now.
-        if openConversation == item.channelID, UIApplication.shared.applicationState == .active { message.read = true }
+        // Arriving in the conversation on screen: it is read now, and needs no pop-up.
+        let onScreen = openConversation == item.channelID && UIApplication.shared.applicationState == .active
+        if onScreen { message.read = true }
         append(message)
+        if !onScreen && !RelayInbox.wasAnnounced(item.burst) { announce(item) }
+    }
+
+    /// A pop-up with a sound (none on Do Not Disturb), without what it says: it burns once
+    /// read, and a notification would keep it.
+    private func announce(_ item: ReceivedContent) {
+        RelayInbox.noteAnnounced(item.burst)
+        let note = UNMutableNotificationContent()
+        note.title = item.title
+        note.body = item.codec == .jpeg ? "Photo" : "Message"
+        note.sound = item.quiet ? nil : .default
+        note.threadIdentifier = item.channelID.description
+        note.userInfo["eptt.messages"] = item.channelID.description
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "message-" + item.burst, content: note, trigger: nil))
+    }
+
+    /// Whether a pop-up for this conversation should show now: not while it is on screen.
+    func shouldPresent(channel: String) -> Bool {
+        !(openConversation?.description == channel && UIApplication.shared.applicationState == .active)
     }
 
     private func settle(_ id: UUID, legs: [TransferRecord.Leg]) {

@@ -5083,6 +5083,10 @@ struct ReceivedContent {
     let data: Data
     let date: Date
     let route: Route
+    /// For its notification: who sent it ("Sam", or "Sam · Crew" in a talk group).
+    let title: String
+    /// The sender is held by Do Not Disturb: announce it without a sound.
+    let quiet: Bool
 }
 
 extension PTTEngine {
@@ -5403,25 +5407,12 @@ extension PTTEngine {
         }
         contentReceipt(burst, to: r.sender, at: endpoint)
         guard let contact = self.contact(r.sender) else { return }
-        let item = ReceivedContent(burst: burst.description, channelID: r.channel.id, from: contact.id,
-                                   fromName: contact.name, codec: r.codec, data: data, date: Date(), route: r.route)
-        DispatchQueue.main.async { [weak self] in self?.onContent?(.received(item)) }
-        guard !isForeground else { return }
-        // Announced without what it says: it burns once read, and a notification would keep it.
-        let quiet = holds(r.sender)
         let title = r.channel.kind == .group ? "\(contact.name) · \(displayName(of: r.channel))" : contact.name
-        let body = r.codec == .jpeg ? "Photo" : "Message"
-        let thread = r.channel.id.description
-        DispatchQueue.main.async {
-            let note = UNMutableNotificationContent()
-            note.title = title
-            note.body = body
-            note.sound = quiet ? nil : .default
-            note.threadIdentifier = thread
-            note.userInfo["eptt.messages"] = thread
-            UNUserNotificationCenter.current().add(
-                UNNotificationRequest(identifier: UUID().uuidString, content: note, trigger: nil))
-        }
+        let item = ReceivedContent(burst: burst.description, channelID: r.channel.id, from: contact.id,
+                                   fromName: contact.name, codec: r.codec, data: data, date: Date(), route: r.route,
+                                   title: title, quiet: holds(r.sender))
+        // The message store announces it (pop-up and sound) unless its conversation is on screen.
+        DispatchQueue.main.async { [weak self] in self?.onContent?(.received(item)) }
     }
 
     /// Tells the sender a finished item arrived (again, if they resend it). Live paths only.

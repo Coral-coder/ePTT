@@ -13,6 +13,8 @@ struct TalkOrb: View {
     var pressed = false
     /// Everyone on the channel has a post-quantum link (protocol 2): the mic becomes a quantum lock.
     var quantumSafe = false
+    /// "HOLD TO TALK" under the icon; off where the orb is too small to read it.
+    var showsCaption = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var spin = SpinClock()
@@ -129,11 +131,20 @@ struct TalkOrb: View {
     private var label: some View {
         VStack(spacing: orbSize * 0.04) {
             if quantumSafe && mode != .receiving {
-                QuantumLock(size: orbSize * 0.2, charging: mode == .transmitting, color: textColor)
+                QuantumLock(size: orbSize * iconScale, charging: mode == .transmitting, color: textColor)
             } else {
                 Image(systemName: iconName)
-                    .font(.system(size: orbSize * 0.2, weight: .medium))
+                    .font(.system(size: orbSize * iconScale, weight: .medium))
             }
+            if showsCaption { captionText }
+        }
+        .foregroundStyle(textColor)
+    }
+
+    /// Without the caption the icon fills more of the orb.
+    private var iconScale: CGFloat { showsCaption ? 0.2 : 0.34 }
+
+    private var captionText: some View {
             Text(caption)
                 .font(NX.label(max(12, orbSize * 0.078), .bold))
                 .tracking(orbSize * 0.012)
@@ -142,8 +153,6 @@ struct TalkOrb: View {
                 // A faint light edge keeps the dark text crisp on the bright gel.
                 .shadow(color: .white.opacity(0.75), radius: 0.6)
                 .shadow(color: .white.opacity(0.35), radius: 3)
-        }
-        .foregroundStyle(textColor)
     }
 
     private var textColor: Color { hot ? Color(hex: 0x00182B) : Color(hex: 0x011526) }

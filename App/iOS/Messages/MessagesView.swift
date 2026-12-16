@@ -83,6 +83,17 @@ struct MessagesView: View {
             }
             .clearsTabBar()
         }
+        // A tapped message notification opens its conversation.
+        .onAppear { openRequested() }
+        .onChange(of: store.openRequest) { openRequested() }
+    }
+
+    private func openRequested() {
+        guard let request = store.openRequest else { return }
+        store.openRequest = nil
+        if let id = model.snapshot.channels.first(where: { $0.id.description == request })?.id {
+            path = [id]
+        }
     }
 
     private func preview(_ row: Row) -> String {
@@ -202,8 +213,10 @@ struct ConversationView: View {
     @State private var pick: PhotosPickerItem?
     @State private var preparing = false
     @State private var talking = false
+    @State private var width: CGFloat = 390
     @State private var viewing: ChatMessage?
     @FocusState private var typing: Bool
+    @Environment(\.dismiss) private var dismiss
 
     private var channel: Channel? { model.snapshot.channels.first { $0.id == channelID } }
     private var name: String { channel.map { model.displayName(of: $0) } ?? "Conversation" }
@@ -261,21 +274,9 @@ struct ConversationView: View {
             composer
         }
         .background(Color.black)
-        .navigationTitle(name)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                VStack(spacing: 1) {
-                    Text(name).font(.headline).foregroundStyle(.white).lineLimit(1)
-                    if let channel {
-                        Text(model.isOnline(channel) ? "Online" : model.connectionStatus(channel))
-                            .font(.caption2)
-                            .foregroundStyle(model.isOnline(channel) ? IM.green : IM.secondary)
-                            .lineLimit(1)
-                    }
-                }
-            }
-        }
+        .safeAreaInset(edge: .top, spacing: 0) { header }
+        .toolbar(.hidden, for: .navigationBar)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width = $0 }
         .onAppear { store.openConversation = channelID }
         .onDisappear {
             if store.openConversation == channelID { store.openConversation = nil }
@@ -343,8 +344,6 @@ struct ConversationView: View {
             }
             .background(RoundedRectangle(cornerRadius: 19, style: .continuous).fill(IM.field))
             .overlay(RoundedRectangle(cornerRadius: 19, style: .continuous).strokeBorder(IM.separator, lineWidth: 1))
-
-            talkButton
         }
         .padding(.horizontal, 10)
         .padding(.top, 6)
@@ -352,32 +351,84 @@ struct ConversationView: View {
         .background(Color.black)
     }
 
-    /// The walkie-talkie: hold to talk to this conversation, release to send.
-    private var talkButton: some View {
-        ZStack {
-            Circle()
-                .fill(talking ? IM.red : IM.blue)
-                .shadow(color: (talking ? IM.red : IM.blue).opacity(0.6), radius: talking ? 10 : 0)
-            Image(systemName: talking ? "mic.fill" : "antenna.radiowaves.left.and.right")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
+    /// Name, channel and the round push-to-talk button, always on screen at the top.
+    private var header: some View {
+        HStack(spacing: 10) {
+            Button { dismiss() } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(IM.blue)
+                    .frame(width: 32, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Back")
+
+            if let channel {
+                Avatar(name: name, isGroup: channel.kind == .group, online: model.isOnline(channel), size: 40)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                if let channel {
+                    Text(model.channelSubtitle(channel))
+                        .font(.caption)
+                        .foregroundStyle(model.isOnline(channel) ? IM.green : IM.secondary)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.85)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+
+            talkOrb
         }
-        .frame(width: 38, height: 38)
-        .scaleEffect(talking ? 1.15 : 1)
-        .animation(.easeOut(duration: 0.12), value: talking)
-        .contentShape(Circle())
-        .modifier(HoldToTalk(onPress: {
-            talking = true
-            UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
-            model.engine.pressTalk(on: channelID)
-        }, onRelease: { _ in
-            talking = false
-            model.engine.releaseTalk()
-        }))
-        .accessibilityElement()
-        .accessibilityLabel("Push to talk")
-        .accessibilityHint("Hold to talk to \(name), release to send")
-        .accessibilityAddTraits(.isButton)
+        .padding(.leading, 6)
+        .padding(.trailing, 12)
+        .padding(.vertical, 6)
+        .background(Color.black)
+        .overlay(alignment: .bottom) { IM.separator.frame(height: 1) }
+    }
+
+    /// At least a fifth of the screen width, the same orb as the Talk screen.
+    private var orbDiameter: CGFloat { min(max(width / 3.6, 84), 130) }
+
+    private var orbMode: TalkOrb.Mode {
+        switch live {
+        case .talking: return .transmitting
+        case .hearing: return .receiving
+        case .none: return channel == nil ? .disabled : .idle
+        }
+    }
+
+    /// The walkie-talkie: hold to talk to this conversation, release to send.
+    /// Same press path as the Talk screen's orb.
+    private var talkOrb: some View {
+        TalkOrb(mode: orbMode, diameter: orbDiameter, pressed: talking,
+                quantumSafe: channel.map(model.isQuantumSafe) ?? false,
+                showsCaption: false)
+            .frame(width: orbDiameter, height: orbDiameter)
+            .contentShape(Circle())
+            .modifier(HoldToTalk(onPress: {
+                guard channel != nil else { return }
+                talking = true
+                UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+                model.engine.pressTalk(on: channelID)
+            }, onRelease: { _ in
+                guard talking else { return }
+                talking = false
+                model.engine.releaseTalk()
+            }))
+            .accessibilityElement()
+            .accessibilityLabel("Push to talk")
+            .accessibilityValue(orbMode == .transmitting ? "Transmitting" : orbMode == .receiving ? "Receiving" : "Ready")
+            .accessibilityHint("Touch and hold to talk to \(name)")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction(named: "Start talking") { model.engine.pressTalk(on: channelID) }
+            .accessibilityAction(named: "Stop talking") { model.engine.releaseTalk() }
     }
 
     private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool) {

@@ -150,9 +150,12 @@ final class NotificationService: UNNotificationServiceExtension {
                 content.title = item.channel == item.talker ? item.talker : "\(item.talker) · \(item.channel)"
                 content.subtitle = ""
                 content.body = item.picture ? "Photo" : "Message"
-                content.sound = quiet ? nil : .default
+                // Already announced by the app (it came straight through too): no second sound.
+                content.sound = quiet || RelayInbox.wasAnnounced(item.burst) ? nil : .default
                 content.attachments = []
-                content.threadIdentifier = "messages"
+                content.threadIdentifier = item.channelID
+                content.userInfo["eptt.messages"] = item.channelID
+                RelayInbox.noteAnnounced(item.burst)
                 return
             }
             // Nothing to play (key exchange or link upkeep, or a message we can't open): say
