@@ -583,6 +583,12 @@ struct MessageBubble: View {
                     }
                 if !message.outgoing { Spacer(minLength: 48) }
             }
+            if !message.outgoing, message.hasTimer, !message.kept {
+                Label(BurnTimer.incoming(message.lifetime ?? 0), systemImage: "timer")
+                    .font(.caption2)
+                    .foregroundStyle(IM.secondary)
+                    .padding(.horizontal, 6)
+            }
             if message.kept || showStatus {
                 HStack(spacing: 4) {
                     if message.kept {
@@ -669,9 +675,9 @@ struct ConversationSettings: View {
                         }
                     }
                 } header: {
-                    Text("Delete messages after reading")
+                    Text("Delete what I send, after it's read")
                 } footer: {
-                    Text("For what you send in this conversation, on both phones.")
+                    Text("You set this as the sender. It goes with each message, and their phone follows it.")
                 }
                 Section {
                     Button(role: .destructive) { confirming = true } label: {
