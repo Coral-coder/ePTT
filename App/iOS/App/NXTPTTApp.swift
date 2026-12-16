@@ -12,6 +12,7 @@ struct NXTPTTApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                .statusBarHidden(true)
                 .environmentObject(AppModel.shared)
                 .onOpenURL { url in AppModel.shared.openFromOutside(url.absoluteString) }
                 // Nothing on screen when it isn't ours alone (PrivacyCover.swift).

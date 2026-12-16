@@ -295,9 +295,10 @@ struct ConversationView: View {
         .sheet(isPresented: $showingSettings) {
             ConversationSettings(channelID: channelID, name: name, isGroup: channel?.kind == .group)
                 .presentationDetents([.medium, .large])
+                .statusBarHidden(true)
         }
         .fullScreenCover(item: $viewing) { message in
-            PhotoViewer(image: store.image(message)) { viewing = nil }
+            PhotoViewer(image: store.image(message)) { viewing = nil }.statusBarHidden(true)
         }
     }
 
@@ -701,6 +702,7 @@ struct ConversationSettings: View {
                     dismiss()
                 }
                 .presentationDetents([.height(260)])
+                .statusBarHidden(true)
             }
         }
         .preferredColorScheme(.dark)
