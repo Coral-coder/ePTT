@@ -784,8 +784,12 @@ and whoever still finds it in a list it keeps rekeys it out (§5.2).
 A text or a picture is a burst like a voice message, sealed and delivered the same way
 (live, backlog, then relay), with these differences:
 
-- BURST_START carries codec 3 (text, UTF-8, at most 4096 bytes) or 4 (JPEG, at most
-  400 000 bytes); sample_rate and frame_ms are 0. The content is cut into chunks of at
+- BURST_START carries codec 3 (text, UTF-8, at most 4096 bytes), 4 (JPEG, at most
+  400 000 bytes) or 5 (a command, at most 64 bytes); frame_ms is 0. For content,
+  sample_rate carries the item's options, covered by the signature: bits 0-23 are its
+  lifetime in seconds (0 = deleted when its conversation is closed after reading,
+  otherwise that long after it was read), and bit 31 says the sender lets the recipient
+  keep it. The content is cut into chunks of at
   most 880 bytes. VOICE packet i carries chunk i alone (seq = i, count = 1), and
   BURST_END's frame_count is the number of chunks.
 - The sender sends BURST_START, the chunks in batches of 16 about 15 ms apart, and
@@ -799,10 +803,13 @@ A text or a picture is a burst like a voice message, sealed and delivered the sa
   still linked and without a receipt; members still without one get it through the
   relay. Watches never send receipts for content, so a phone gets its relay copy.
 - A notification for a text or picture never includes its content. Devices delete a
-  read message unless the user keeps it (burn after reading); this is local and not on
-  the wire.
+  read message as its lifetime says (burn after reading); it can be kept only if bit 31
+  was set.
+- Command 1 (one byte, 0x01) is a purge: the receiver deletes every message in that
+  conversation, kept or not (on a talk group: every message from that sender). It is
+  never shown or announced.
 - Devices that set HELLO bit 6 show content. Older ones drop codecs 3 and 4 as
-  malformed.
+  malformed; earlier builds ignore the options and drop codec 5.
 
 ## 8. Wake through APNs (iOS peers)
 

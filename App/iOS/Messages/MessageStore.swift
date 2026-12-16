@@ -28,6 +28,47 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var status: String?
     /// Outgoing: it reached nobody.
     var failed = false
+    /// The sender's delete timer, in seconds: 0 or nil = it burns when its conversation is
+    /// closed after reading; otherwise that long after `clockStart`.
+    var lifetime: Int?
+    /// The sender lets it be kept.
+    var keepable: Bool?
+    /// When its timer started: read (incoming), delivered (outgoing).
+    var clockStart: Date?
+    /// Who sent it (incoming): their identity ID, so a talk group purge takes only theirs.
+    var senderID: String?
+
+    var hasTimer: Bool { (lifetime ?? 0) > 0 }
+    var canKeep: Bool { keepable == true }
+    var expiresAt: Date? {
+        guard hasTimer, !kept, let clockStart else { return nil }
+        return clockStart.addingTimeInterval(TimeInterval(lifetime ?? 0))
+    }
+}
+
+/// How long messages in a conversation last, set per conversation.
+enum BurnTimer {
+    /// Seconds; 0 = once read, when the conversation is closed.
+    static let presets: [Int] = [0, 5, 30, 60, 300, 3_600, 86_400, 604_800]
+
+    static func label(_ seconds: Int) -> String {
+        switch seconds {
+        case 0: return "When I leave the chat"
+        case 5: return "5 seconds"
+        case 30: return "30 seconds"
+        case 60: return "1 minute"
+        case 300: return "5 minutes"
+        case 3_600: return "1 hour"
+        case 86_400: return "1 day"
+        case 604_800: return "1 week"
+        default: return "\(seconds) seconds"
+        }
+    }
+
+    /// The line at the top of a conversation.
+    static func banner(_ seconds: Int) -> String {
+        seconds == 0 ? "Messages burn once read." : "Messages delete \(label(seconds).lowercased()) after they're read."
+    }
 }
 
 /// Texts and pictures, burn after reading: an incoming message is deleted once it has been
@@ -48,9 +89,13 @@ final class MessageStore: ObservableObject {
     /// straight through is not shown twice.
     private var seen: [String: Date] = [:]
 
+    /// Each conversation's delete timer in seconds (channel ID, hex), for what we send.
+    @Published private(set) var timers: [String: Int] = [:]
+
     private struct Saved: Codable {
         var messages: [ChatMessage]
         var seen: [String: Date]
+        var timers: [String: Int]?
     }
 
     private static var folder: URL {
@@ -72,6 +117,7 @@ final class MessageStore: ObservableObject {
         if let data = try? Data(contentsOf: Self.file), let saved = try? JSONDecoder().decode(Saved.self, from: data) {
             messages = saved.messages
             seen = saved.seen
+            timers = saved.timers ?? [:]
         }
         // Anything that was mid-send when the app stopped never finished.
         for i in messages.indices where messages[i].sending {
@@ -80,6 +126,7 @@ final class MessageStore: ObservableObject {
             messages[i].status = "Not delivered: the app closed before it was sent"
         }
         burnRead(in: nil)
+        expire()
         removeStrayPhotos()
     }
 
@@ -115,10 +162,19 @@ final class MessageStore: ObservableObject {
 
     // MARK: - Sending
 
-    func sendText(_ raw: String, to channel: ChannelID, engine: PTTEngine) {
+    func timer(for channel: ChannelID) -> Int { timers[channel.description] ?? 0 }
+
+    func setTimer(_ seconds: Int, for channel: ChannelID) {
+        timers[channel.description] = seconds == 0 ? nil : seconds
+        save()
+    }
+
+    func sendText(_ raw: String, to channel: ChannelID, keepable: Bool = false, engine: PTTEngine) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         var message = ChatMessage(channelID: channel, outgoing: true, senderName: "", kind: .text, text: text, date: Date())
+        message.lifetime = timer(for: channel)
+        message.keepable = keepable
         message.sending = true
         guard Data(text.utf8).count <= ContentBurst.maxTextBytes else {
             message.sending = false
@@ -128,12 +184,18 @@ final class MessageStore: ObservableObject {
             return
         }
         append(message)
-        engine.sendContent(Data(text.utf8), codec: .text, on: channel, id: message.id)
+        engine.sendContent(Data(text.utf8), codec: .text, on: channel, id: message.id, options: options(message))
+    }
+
+    private func options(_ message: ChatMessage) -> ContentOptions {
+        ContentOptions(lifetime: UInt32(max(0, message.lifetime ?? 0)), keepable: message.canKeep)
     }
 
     /// A picture already made small enough to send by `PhotoPrep` (nil: it couldn't be read).
-    func sendPhoto(jpeg: Data?, to channel: ChannelID, engine: PTTEngine) {
+    func sendPhoto(jpeg: Data?, to channel: ChannelID, keepable: Bool = false, engine: PTTEngine) {
         var message = ChatMessage(channelID: channel, outgoing: true, senderName: "", kind: .photo, date: Date())
+        message.lifetime = timer(for: channel)
+        message.keepable = keepable
         guard let jpeg, jpeg.count <= ContentBurst.maxImageBytes else {
             message.failed = true
             message.status = "Not sent: that picture couldn't be read"
@@ -150,7 +212,14 @@ final class MessageStore: ObservableObject {
         message.photoFile = name
         message.sending = true
         append(message)
-        engine.sendContent(jpeg, codec: .jpeg, on: channel, id: message.id)
+        engine.sendContent(jpeg, codec: .jpeg, on: channel, id: message.id, options: options(message))
+    }
+
+    /// Burn everything: every message in this conversation goes, kept or not, here and on
+    /// their phone (on a talk group: what we sent, on everyone's).
+    func purge(_ channel: ChannelID, engine: PTTEngine) {
+        clear(channel)
+        engine.sendContent(Data([ContentOptions.purgeCommand]), codec: .control, on: channel, id: UUID())
     }
 
     // MARK: - From the engine
@@ -167,8 +236,15 @@ final class MessageStore: ObservableObject {
         seen = seen.filter { now.timeIntervalSince($0.value) < Relay.lifetime }
         guard seen[item.burst] == nil else { return }
         seen[item.burst] = now
+        if item.codec == .control {
+            if item.data.first == ContentOptions.purgeCommand { purged(by: item) } else { save() }
+            return
+        }
         var message = ChatMessage(channelID: item.channelID, outgoing: false, senderName: item.fromName,
                                   kind: item.codec == .jpeg ? .photo : .text, date: item.date)
+        message.lifetime = Int(item.options.lifetime)
+        message.keepable = item.options.keepable
+        message.senderID = item.from.description
         switch item.codec {
         case .text:
             guard let text = String(data: item.data, encoding: .utf8) else { return save() }
@@ -179,12 +255,15 @@ final class MessageStore: ObservableObject {
             let name = message.id.uuidString + ".jpg"
             guard write(item.data, to: name) else { return save() }
             message.photoFile = name
-        case .opus, .pcm16:
+        case .opus, .pcm16, .control:
             return
         }
         // Arriving in the conversation on screen: it is read now, and needs no pop-up.
         let onScreen = openConversation == item.channelID && UIApplication.shared.applicationState == .active
-        if onScreen { message.read = true }
+        if onScreen {
+            message.read = true
+            message.clockStart = Date()
+        }
         append(message)
         if !onScreen && !RelayInbox.wasAnnounced(item.burst) { announce(item) }
     }
@@ -203,6 +282,29 @@ final class MessageStore: ObservableObject {
             UNNotificationRequest(identifier: "message-" + item.burst, content: note, trigger: nil))
     }
 
+    /// The other side burned everything: their whole conversation with us goes (on a talk
+    /// group, what they sent), kept or not, with its pop-ups.
+    private func purged(by item: ReceivedContent) {
+        let sender = item.from.description
+        let doomed = messages.indices.filter { i in
+            let m = messages[i]
+            guard m.channelID == item.channelID else { return false }
+            return item.group ? (!m.outgoing && m.senderID == sender) : true
+        }
+        remove(at: doomed)
+        save()
+        if !item.group { removePopUps(in: item.channelID) }
+    }
+
+    private func removePopUps(in channel: ChannelID) {
+        let thread = channel.description
+        let center = UNUserNotificationCenter.current()
+        center.getDeliveredNotifications { notes in
+            let ids = notes.filter { $0.request.content.threadIdentifier == thread }.map(\.request.identifier)
+            center.removeDeliveredNotifications(withIdentifiers: ids)
+        }
+    }
+
     /// Whether a pop-up for this conversation should show now: not while it is on screen.
     func shouldPresent(channel: String) -> Bool {
         !(openConversation?.description == channel && UIApplication.shared.applicationState == .active)
@@ -214,8 +316,11 @@ final class MessageStore: ObservableObject {
         let reached = legs.filter { $0.route != .failed }
         messages[i].failed = reached.isEmpty
         messages[i].status = Self.summary(legs)
-        // Delivered while its conversation is closed: nothing left to see, it burns now.
-        if !messages[i].failed, !messages[i].kept, openConversation != messages[i].channelID {
+        if !messages[i].failed, messages[i].hasTimer {
+            // On a timer: it counts from delivery.
+            messages[i].clockStart = Date()
+        } else if !messages[i].failed, !messages[i].kept, openConversation != messages[i].channelID {
+            // Delivered while its conversation is closed: nothing left to see, it burns now.
             remove(at: [i])
         }
         save()
@@ -240,12 +345,15 @@ final class MessageStore: ObservableObject {
     func markRead(_ id: UUID) {
         guard let i = messages.firstIndex(where: { $0.id == id }), !messages[i].read, !messages[i].outgoing else { return }
         messages[i].read = true
+        if messages[i].clockStart == nil { messages[i].clockStart = Date() }
         save()
     }
 
+    /// Only a message whose sender allowed it can be kept (one kept before that rule can be let go).
     func toggleKeep(_ id: UUID) {
-        guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
+        guard let i = messages.firstIndex(where: { $0.id == id }), messages[i].canKeep || messages[i].kept else { return }
         messages[i].kept.toggle()
+        if !messages[i].kept, messages[i].hasTimer, messages[i].clockStart == nil { messages[i].clockStart = Date() }
         save()
     }
 
@@ -261,7 +369,7 @@ final class MessageStore: ObservableObject {
     func burnRead(in channel: ChannelID?) {
         let doomed = messages.indices.filter { i in
             let m = messages[i]
-            guard channel == nil || m.channelID == channel, !m.kept else { return false }
+            guard channel == nil || m.channelID == channel, !m.kept, !m.hasTimer else { return false }
             return m.outgoing ? (!m.sending && !m.failed) : m.read
         }
         guard !doomed.isEmpty else { return }
@@ -298,8 +406,34 @@ final class MessageStore: ObservableObject {
     }
 
     private func save() {
-        guard let data = try? JSONEncoder().encode(Saved(messages: messages, seen: seen)) else { return }
+        guard let data = try? JSONEncoder().encode(Saved(messages: messages, seen: seen, timers: timers)) else { return }
         try? data.write(to: Self.file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        scheduleExpiry()
+    }
+
+    // MARK: - Timers
+
+    private var expiryTask: Task<Void, Never>?
+
+    /// Deletes every message whose timer has run out. Also called when the app comes back,
+    /// since nothing runs while iOS has it suspended.
+    func expire() {
+        let now = Date()
+        let doomed = messages.indices.filter { messages[$0].expiresAt.map { $0 <= now } ?? false }
+        guard !doomed.isEmpty else { return scheduleExpiry() }
+        remove(at: doomed)
+        save()
+    }
+
+    private func scheduleExpiry() {
+        expiryTask?.cancel()
+        guard let next = messages.compactMap(\.expiresAt).min() else { return }
+        let wait = max(0.05, next.timeIntervalSinceNow)
+        expiryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(wait))
+            guard !Task.isCancelled else { return }
+            self?.expire()
+        }
     }
 
     /// Pictures whose message is gone (e.g. the app stopped mid-burn).

@@ -507,7 +507,8 @@ enum RelayInbox {
         var processor = PacketProcessor(local: local, agreement: sync.keyAgreement(local))
         for packet in packets {
             guard let inbound = sync.open(packet, processor: &processor),
-                  case .burstStart(let start) = inbound.message, start.codec.isContent else { continue }
+                  case .burstStart(let start) = inbound.message, start.codec.isContent,
+                  start.codec != .control else { continue }   // a purge is never announced
             if let keyID = inbound.openedKeyID, OneTimeKeyStore.isOneTime(keyID) { noteOneTimeKeyUsed(keyID) }
             let sender = inbound.header.senderID
             guard !sync.isBlocked(sender) else { return nil }

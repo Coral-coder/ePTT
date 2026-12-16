@@ -297,8 +297,8 @@ enum VoiceCodecFactory {
         case .pcm16:
             guard (8_000...48_000).contains(sampleRate) else { return nil }
             return PCM16Decoder(sampleRate: Double(sampleRate), frameMilliseconds: frameMs)
-        case .text, .jpeg:
-            return nil   // a text or picture message, not sound (PROTOCOL.md §7.1)
+        case .text, .jpeg, .control:
+            return nil   // a text, picture or command message, not sound (PROTOCOL.md §7.1)
         }
     }
 }

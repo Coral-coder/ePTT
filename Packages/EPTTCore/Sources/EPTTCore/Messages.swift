@@ -79,9 +79,37 @@ public enum VoiceCodecID: UInt8, Codable {
     case text = 3
     /// A picture message (JPEG) sent as a burst.
     case jpeg = 4
+    /// A conversation command sent as a burst (PROTOCOL.md §7.1): one byte, 1 = purge.
+    case control = 5
 
-    /// Text or a picture rather than audio: the frames are chunks of one item, not sound.
-    public var isContent: Bool { self == .text || self == .jpeg }
+    /// Text, a picture or a command rather than audio: the frames are chunks of one item, not sound.
+    public var isContent: Bool { self == .text || self == .jpeg || self == .control }
+}
+
+/// A content burst's options, carried in its signed BURST_START `sample_rate` field, which has
+/// no other use for content (PROTOCOL.md §7.1).
+public struct ContentOptions: Equatable {
+    /// Seconds from reading (the sender: from delivery) until it deletes itself; 0 = when its
+    /// conversation is closed after reading.
+    public var lifetime: UInt32
+    /// The sender lets the recipient keep it.
+    public var keepable: Bool
+
+    public static let maxLifetime: UInt32 = 0x00FF_FFFF
+    /// Commands (`VoiceCodecID.control`).
+    public static let purgeCommand: UInt8 = 1
+
+    public init(lifetime: UInt32 = 0, keepable: Bool = false) {
+        self.lifetime = min(lifetime, Self.maxLifetime)
+        self.keepable = keepable
+    }
+
+    public init(rawValue: UInt32) {
+        lifetime = rawValue & Self.maxLifetime
+        keepable = rawValue & 0x8000_0000 != 0
+    }
+
+    public var rawValue: UInt32 { min(lifetime, Self.maxLifetime) | (keepable ? 0x8000_0000 : 0) }
 }
 
 /// BURST_START (0x02): opens a signed transmission and carries its per-recipient key envelopes.
