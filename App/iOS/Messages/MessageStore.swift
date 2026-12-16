@@ -67,7 +67,13 @@ enum BurnTimer {
 
     /// The line at the top of a conversation.
     static func banner(_ seconds: Int) -> String {
-        seconds == 0 ? "Messages burn once read." : "Messages delete \(label(seconds).lowercased()) after they're read."
+        (seconds == 0 ? "What you send burns once it's read." : "What you send deletes \(label(seconds).lowercased()) after it's read.")
+            + " What you get deletes when its sender set."
+    }
+
+    /// Under an incoming message on a timer: the sender's setting, which this phone follows.
+    static func incoming(_ seconds: Int) -> String {
+        "Sender set: deletes \(label(seconds).lowercased()) after reading"
     }
 }
 

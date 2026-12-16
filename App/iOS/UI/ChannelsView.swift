@@ -67,8 +67,8 @@ struct ChannelsView: View {
                 .padding(.bottom, 24)
             }
         }
-        .sheet(isPresented: $creatingGroup) { NewGroupView() }
-        .sheet(isPresented: $joining) { AddContactView() }
+        .sheet(isPresented: $creatingGroup) { NewGroupView().statusBarHidden(true) }
+        .sheet(isPresented: $joining) { AddContactView().statusBarHidden(true) }
     }
 }
 
@@ -218,7 +218,7 @@ struct GroupCard: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(selected ? NX.ice.opacity(0.85) : .clear, lineWidth: 1)
         )
-        .sheet(isPresented: $inviting) { GroupInviteView(channel: channel) }
+        .sheet(isPresented: $inviting) { GroupInviteView(channel: channel).statusBarHidden(true) }
         .alert("Rename group", isPresented: $renaming) {
             TextField("Name", text: $newName)
             Button("Rename") { model.engine.renameGroup(channel.id, to: newName) }
@@ -468,7 +468,7 @@ struct GroupInviteView: View {
         }
         .preferredColorScheme(.dark)
         .onAppear { load(fresh: false) }
-        .fullScreenCover(isPresented: $faceToFace) { FacePairView(group: channel) }
+        .fullScreenCover(isPresented: $faceToFace) { FacePairView(group: channel).statusBarHidden(true) }
     }
 
     private func load(fresh: Bool) {

@@ -76,6 +76,8 @@
 		<string>push-to-talk</string>
 		<string>remote-notification</string>
 	</array>
+	<key>UIStatusBarHidden</key>
+	<true/>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

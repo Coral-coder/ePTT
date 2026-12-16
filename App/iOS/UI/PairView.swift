@@ -55,9 +55,9 @@ struct PairView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
         }
-        .sheet(isPresented: $scanning) { AddContactView() }
-        .fullScreenCover(isPresented: $facePairing) { FacePairView() }
-        .sheet(isPresented: $creatingGroup) { NewGroupView() }
+        .sheet(isPresented: $scanning) { AddContactView().statusBarHidden(true) }
+        .fullScreenCover(isPresented: $facePairing) { FacePairView().statusBarHidden(true) }
+        .sheet(isPresented: $creatingGroup) { NewGroupView().statusBarHidden(true) }
         .onAppear { model.engine.myCardURI { uri = $0 } }
     }
 

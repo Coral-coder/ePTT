@@ -36,10 +36,10 @@ struct RootView: View {
             Text(prompt.message)
         }
         .sheet(item: Binding(get: { model.snapshot.joinRequests.first }, set: { _ in })) { request in
-            JoinRequestView(request: request)
+            JoinRequestView(request: request).statusBarHidden(true)
         }
         .fullScreenCover(isPresented: Binding(get: { model.needsOnboarding }, set: { _ in })) {
-            OnboardingView()
+            OnboardingView().statusBarHidden(true)
         }
         // Notifications are asked for once there's a name: right after onboarding for someone
         // new, and at once for everyone else (their snapshot arrives with the name confirmed).
@@ -742,7 +742,7 @@ struct DoNotDisturbButton: View {
         }
         .accessibilityLabel("Do Not Disturb")
         .accessibilityValue(on ? "On" : "Off")
-        .sheet(isPresented: $choosingTime) { QuietUntilPicker() }
+        .sheet(isPresented: $choosingTime) { QuietUntilPicker().statusBarHidden(true) }
     }
 
     static func nextMorning(from now: Date = Date()) -> Date {
